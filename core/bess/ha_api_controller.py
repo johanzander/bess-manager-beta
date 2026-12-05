@@ -38,6 +38,12 @@ logger = logging.getLogger(__name__)
 # Beyond this the readings genuinely disagree and no load is reported.
 _LIVE_LOAD_SKEW_TOLERANCE_W = 100.0
 
+# Failure categories a write that steers the battery is recorded under: every
+# write through _service_call_with_retry without an explicit category is one.
+# The vendor integration's services keep their own name so a debug bundle shows
+# which path failed. System health reads this set (#953) -- never restate it.
+CONTROL_WRITE_FAILURE_CATEGORIES = frozenset({"battery_control", "inverter_control"})
+
 # Growatt GEN4 via solax_modbus: the single place that says which TOU slots the
 # product controls (#794). The suffix map, the setup wizard's required-sensor
 # list and the controller health check all derive from this — never restate it.
@@ -1475,11 +1481,19 @@ class HomeAssistantAPIController:
             k: v for k, v in kwargs.items() if k not in ("return_response", "blocking")
         }
 
-        resolved_category = category or (
-            "battery_control"
-            if service_domain in ["number", "input_number", "switch"]
-            else ("inverter_control" if is_vendor_domain else "other")
-        )
+        # Any other write is to an inverter entity (number, switch, select,
+        # time, button): the modbus, SolaX, Solis and Huawei schedules are
+        # written through the latter three, so filing them by domain under
+        # "other" hid them from Battery Control health (#953).
+        # Reads are not control writes, whichever domain serves them: a failed
+        # read must not read as a rejected write, and no read clears one.
+        if is_safe_read:
+            default_category = "other"
+        elif is_vendor_domain:
+            default_category = "inverter_control"
+        else:
+            default_category = "battery_control"
+        resolved_category = category or default_category
         operation = operation or f"Call {service_domain}.{service_name}"
 
         if is_safe_read:
@@ -3617,16 +3631,46 @@ class HomeAssistantAPIController:
                 growatt_config_entry_id = entry["entry_id"]
                 break
 
-        # Find growatt device_id from device registry by matching the
-        # config_entry belonging to growatt_server.  Real HA devices always
-        # carry `config_entries`, so no identifier/serial-number fallback is
-        # needed.
+        # Find the growatt *inverter* device on that config entry. growatt_server
+        # also creates a plant "<name> Total" device on the same entry, and the
+        # TOU actions reject its id (#948), so "any device on this config entry"
+        # is not enough: take the device that owns the inverter sensors.
         growatt_device_id: str | None = None
+        growatt_inverter_platforms: set[str] = set()
         if growatt_config_entry_id:
-            for device in devices_result:
-                if growatt_config_entry_id in device.get("config_entries", []):
-                    growatt_device_id = device["id"]
-                    break
+            inverter_entity_device_ids: set[str] = set()
+            for e in entity_registry_result:
+                if e.get("platform") != "growatt_server":
+                    continue
+                uid = str(e.get("unique_id", ""))
+                for marker, platform in self._GROWATT_CLOUD_INVERTER_MARKERS.items():
+                    if marker in uid:
+                        growatt_inverter_platforms.add(platform)
+                        if e.get("device_id"):
+                            inverter_entity_device_ids.add(e["device_id"])
+            candidates = [
+                device["id"]
+                for device in devices_result
+                if growatt_config_entry_id in device.get("config_entries", [])
+                and device.get("id") in inverter_entity_device_ids
+            ]
+            if not candidates:
+                logger.error(
+                    "growatt_server: no device on config entry %s owns inverter "
+                    "sensors (%s); TOU schedule writes will not work",
+                    growatt_config_entry_id,
+                    ", ".join(self._GROWATT_CLOUD_INVERTER_MARKERS),
+                )
+            else:
+                growatt_device_id = candidates[0]
+                if len(candidates) > 1:
+                    logger.warning(
+                        "growatt_server: %d inverter devices on one config entry "
+                        "(%s); using %s",
+                        len(candidates),
+                        ", ".join(candidates),
+                        growatt_device_id,
+                    )
 
         # Find huawei_solar config_entry_id, then the *battery* device
         # within it (huawei_solar creates multiple devices per config entry —
@@ -3657,24 +3701,16 @@ class HomeAssistantAPIController:
                     huawei_device_id = device["id"]
                     break
 
-        # Determine inverter type from entity registry unique_id prefixes.
-        # The HA growatt_server integration uses different sensor key prefixes
-        # depending on the Growatt Cloud device_type:
-        #   "min"/"tlx" (AC-coupled) → sensors from tlx.py → unique_id "{SN}-tlx_*"
-        #   "mix"       (DC-coupled) → sensors from mix.py → unique_id "{SN}-mix_*"
-        #   "sph"       (DC-coupled) → sensors from sph.py → unique_id "{SN}-mix_*"/"{SN}-sph_*"
-        # We check for "-tlx_" as the positive MIN signal.
         # Build detected_platforms list — all platforms we can identify from
         # the entity registry, independent of what the user has selected.
+        # Growatt cloud: a "-tlx_" inverter sensor is the positive MIN signal
+        # (see _GROWATT_CLOUD_INVERTER_MARKERS).
         detected_platforms: list[str] = []
         if growatt_config_entry_id:
-            has_tlx = any(
-                entry.get("platform") == "growatt_server"
-                and "-tlx_" in str(entry.get("unique_id", ""))
-                for entry in entity_registry_result
-            )
             detected_platforms.append(
-                "growatt_server_min" if has_tlx else "growatt_server_sph"
+                "growatt_server_min"
+                if "growatt_server_min" in growatt_inverter_platforms
+                else "growatt_server_sph"
             )
 
         solax_config_entry = any(
@@ -4408,6 +4444,20 @@ class HomeAssistantAPIController:
     _SOLAX_NATIVE_MARKER_SUFFIX: ClassVar[str] = (
         "remotecontrol_power_control"  # VPP mode selector, SolaX-only
     )
+
+    # Growatt cloud (growatt_server) inverter sensors carry unique_id
+    # "{serial}-{key}", with the key prefix set by the Growatt Cloud
+    # device_type; the plant "Total" device's sensors are "{plant_id}-total_*".
+    #   "min"/"tlx" (AC-coupled) → tlx.py → "{SN}-tlx_*"
+    #   "mix"       (DC-coupled) → mix.py → "{SN}-mix_*"
+    #   "sph"       (DC-coupled) → sph.py → "{SN}-mix_*"/"{SN}-sph_*"
+    # Marker → BESS platform. Identifies both the inverter device (#948) and
+    # the MIN-vs-SPH platform.
+    _GROWATT_CLOUD_INVERTER_MARKERS: ClassVar[dict[str, str]] = {
+        "-tlx_": "growatt_server_min",
+        "-mix_": "growatt_server_sph",
+        "-sph_": "growatt_server_sph",
+    }
 
     _HUAWEI_BATTERY_MARKER_SUFFIX: ClassVar[str] = (
         "storage_working_mode_settings"  # only present on battery-equipped Huawei installs
