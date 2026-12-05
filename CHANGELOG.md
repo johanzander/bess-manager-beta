@@ -4,6 +4,13 @@ All notable changes to BESS Battery Manager will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [11.3.0b3] - 2026-12-05
+
+### Fixed
+
+- **The last quarter of each day is now recorded** — the 23:45 quarter is completed from the Home Assistant recorder after midnight instead of staying a prediction, including on daylight-saving days. Both the 23:45 quarter and the first quarter after midnight now take their midnight reading from the recorder, so they need it to keep your energy sensors' history (it does by default); without it the first quarter is left out of the day's actuals and shows in the "Incomplete Historical Data" banner. ([#933](https://github.com/johanzander/bess-manager/pull/933), [discussion #913](https://github.com/johanzander/bess-manager/discussions/913))
+- **Daylight-saving days read the right recorder history** — the 23- and 25-hour days are no longer cut to 96 quarters, and a restart can no longer leave a day's saved file half-written. ([#933](https://github.com/johanzander/bess-manager/pull/933), [discussion #913](https://github.com/johanzander/bess-manager/discussions/913))
+
 ## [11.3.0b2] - 2026-12-05
 
 ### Added
