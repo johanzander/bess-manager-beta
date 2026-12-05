@@ -4,19 +4,16 @@ All notable changes to BESS Battery Manager will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [11.3.0b2] - 2026-12-05
 
 ### Added
 
-- **HA Statistics consumption forecast works without a load sensor** — on platforms with no load register (e.g. Huawei without EMMA), the load history is derived from the lifetime solar, grid and battery counters, with full history immediately. ([#940](https://github.com/johanzander/bess-manager/issues/940))
 - **Planned Consumption Changes: grid-only blocks** — mark a block `grid_only: true` and BESS plans no battery discharge during it, so declared EV charging works alongside discharge inhibit. ([#936](https://github.com/johanzander/bess-manager/issues/936))
-- **Documentation website** — the guides are published as a searchable site on GitHub Pages, and the README links to it. ([#942](https://github.com/johanzander/bess-manager/issues/942)) (thanks [@JohanAlvedal](https://github.com/JohanAlvedal))
 
 ### Fixed
 
 - **System Health flags rejected battery writes** — Battery Control now turns red while the inverter keeps rejecting schedule or setting writes, on every platform, instead of staying OK. ([#953](https://github.com/johanzander/bess-manager/issues/953))
 - **Growatt cloud: schedules reach the inverter again** — setup picked the plant "Total" device, so Home Assistant rejected every schedule write. Affected users: re-run Settings → Sensors → Auto-Configure and save. ([#948](https://github.com/johanzander/bess-manager/issues/948))
-- **A stalled inverter cloud no longer floods Home Assistant with retried writes** — BESS stops re-sending writes HA has not answered and pauses further writes until HA responds again. ([#937](https://github.com/johanzander/bess-manager/issues/937))
 
 ## [11.2.0] - 2026-11-27
 
