@@ -4,6 +4,20 @@ All notable changes to BESS Battery Manager will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [11.3.0b4] - 2026-12-12
+
+### Added
+
+- **Insights → Performance: how close BESS came to perfect hindsight** — for any past week or month (or the one in progress), compare grid only, solar only, what BESS actually paid and what a perfect-foresight schedule would have paid, with missed savings, captured share, charging and discharging prices and an hour-by-hour view of what hindsight did differently. It is an estimate on your current settings: battery capacity and efficiency are calibrated from your own history, and quarters with no recorded energy or with the battery serving backup below the reserve are left out. ([#934](https://github.com/johanzander/bess-manager/pull/934), [discussion #913](https://github.com/johanzander/bess-manager/discussions/913))
+
+### Changed
+
+- **Growatt VPP control on GEN4 is no longer marked experimental** — the settings label and docs now treat VPP Control as a supported alternative to the TOU schedule on GEN4 inverters. ([#969](https://github.com/johanzander/bess-manager/pull/969))
+
+### Fixed
+
+- **Failed inverter writes are retried with the current plan** — a retry no longer replays an outdated command after a re-plan, an inhibit change or the end of its quarter, and the charge rate and discharge-inhibit checks in the last minutes of the day no longer use tomorrow's plan. ([#952](https://github.com/johanzander/bess-manager/issues/952))
+
 ## [11.3.0b3] - 2026-12-05
 
 ### Fixed

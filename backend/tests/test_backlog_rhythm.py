@@ -10,6 +10,7 @@ shape as `BESS_ENV_FILE` in gh-agent.sh), so no network or live board is needed.
 """
 
 import json
+import re
 import subprocess
 from pathlib import Path
 
@@ -65,13 +66,26 @@ def _item(number: int, **over: object) -> dict:
     return item
 
 
-def _comment(days: int, *, is_reporter: bool = False, is_bot: bool = False) -> dict:
+def _comment(
+    days: int,
+    *,
+    is_reporter: bool = False,
+    is_bot: bool = False,
+    author: str = "someone",
+    marker: str | None = None,
+) -> dict:
     return {
-        "author": "someone",
+        "author": author,
+        "marker": marker,
         "days": days,
         "is_reporter": is_reporter,
         "is_bot": is_bot,
     }
+
+
+def _po_comment(days: int, marker: str | None = "stale-warning") -> dict:
+    """A PO comment; by default the stale warning a nudge posts."""
+    return _comment(days, is_bot=True, author="bess-product-owner", marker=marker)
 
 
 def _run(
@@ -154,41 +168,75 @@ def test_reporter_reply_beats_the_chase(tmp_path: Path) -> None:
 
     assert "recheck_ready" in actions
     assert "nudge_reporter" not in actions
-    assert "park" not in actions
+    assert "close_stale" not in actions
 
 
-def test_nudge_at_threshold_then_park(tmp_path: Path) -> None:
-    ours = _comment(14)  # last word was ours, so the ball is with them
+def test_nudge_warns_then_close_after_the_grace_period(tmp_path: Path) -> None:
+    """Warn, then close -- the Home Assistant stale-bot shape. A reporter who
+    went quiet is warned once by the PO; if the warning itself then sits
+    unanswered for the grace period, the issue is closed."""
     nudge = _actions_for(
         _run(
-            tmp_path, [_item(2, labels=["b"], awaiting="reporter", last_comment=ours)]
+            tmp_path,
+            [_item(2, labels=["b"], awaiting="reporter", last_comment=_comment(14))],
         ),
         2,
     )
-    assert "nudge_reporter" in nudge and "park" not in nudge
+    assert "nudge_reporter" in nudge and "close_stale" not in nudge
 
-    parked = _actions_for(
+    closed = _actions_for(
         _run(
             tmp_path,
-            [_item(3, labels=["b"], awaiting="reporter", last_comment=_comment(28))],
+            [_item(3, labels=["b"], awaiting="reporter", last_comment=_po_comment(14))],
         ),
         3,
     )
-    assert "park" in parked and "nudge_reporter" not in parked
+    assert "close_stale" in closed and "nudge_reporter" not in closed
 
 
-def test_an_open_pr_suppresses_the_chase_and_the_park(tmp_path: Path) -> None:
-    """Parking an item that has an open PR OSCILLATES: `park` says move the
-    card to Backlog, the column derivation says an item with a PR is In Review,
-    so the next pass reports `move_card` to put it back and the pass after that
-    parks it again. #162 did exactly that — parked at 55 quiet days, reported
-    as a mis-placed card, restored, parked again.
+def test_an_issue_is_never_closed_without_a_warning(tmp_path: Path) -> None:
+    """However long it has been quiet, an issue whose last word is not the
+    PO's warning gets the warning first -- never a close out of the blue.
+    #777 sat 74 days on a maintainer question nobody had chased."""
+    item = _item(777, labels=["b"], awaiting="reporter", last_comment=_comment(74))
+    actions = _actions_for(_run(tmp_path, [item]), 777)
+    assert "nudge_reporter" in actions
+    assert "close_stale" not in actions
+
+
+def test_a_po_comment_that_is_not_the_warning_never_closes(
+    tmp_path: Path,
+) -> None:
+    """The PO asks reporters for logs too. Only the warning, carrying its
+    marker, starts the grace period -- any other PO comment gets a warning
+    first, so nobody is closed on a request that never said so."""
+    item = _item(
+        9, labels=["b"], awaiting="reporter", last_comment=_po_comment(30, None)
+    )
+    actions = _actions_for(_run(tmp_path, [item]), 9)
+    assert "nudge_reporter" in actions
+    assert "close_stale" not in actions
+
+
+def test_the_warning_is_given_its_full_grace_period(tmp_path: Path) -> None:
+    item = _item(8, labels=["b"], awaiting="reporter", last_comment=_po_comment(13))
+    assert _actions_for(_run(tmp_path, [item]), 8) == set()
+
+
+def test_an_open_pr_suppresses_the_chase_and_the_close(tmp_path: Path) -> None:
+    """An issue with a PR in flight is never chased or closed as stale. (The
+    old `park` oscillated here: it moved the card to Backlog, the column
+    derivation put an item with a PR back In Review, and #162 bounced between
+    the two at 55 quiet days.)
 
     The rule is also right on its own terms: an issue with a PR in flight is
     not a reporter chase whatever its Awaiting says, and the wait that matters
     is the review, which the PR half already reports.
     """
-    for days, unwanted in ((28, "park"), (14, "nudge_reporter")):
+    for comment, unwanted in (
+        (_po_comment(14), "close_stale"),
+        (_comment(14), "nudge_reporter"),
+    ):
         item = _item(
             162,
             labels=["b"],
@@ -196,18 +244,18 @@ def test_an_open_pr_suppresses_the_chase_and_the_park(tmp_path: Path) -> None:
             prs=[{"number": 167, "mergeable": "MERGEABLE", "isDraft": True}],
             column="In Review",
             board_status="In Review",
-            last_comment=_comment(days),
+            last_comment=comment,
         )
         actions = _actions_for(_run(tmp_path, [item]), 162)
-        assert unwanted not in actions, days
+        assert unwanted not in actions, unwanted
         # ...and no move_card either, so there is nothing to oscillate against.
-        assert "move_card" not in actions, days
+        assert "move_card" not in actions, unwanted
 
 
 def test_the_chase_still_fires_without_a_pr(tmp_path: Path) -> None:
     """The suppression must not swallow the case the rule exists for."""
-    item = _item(163, labels=["b"], awaiting="reporter", last_comment=_comment(28))
-    assert "park" in _actions_for(_run(tmp_path, [item]), 163)
+    item = _item(163, labels=["b"], awaiting="reporter", last_comment=_po_comment(14))
+    assert "close_stale" in _actions_for(_run(tmp_path, [item]), 163)
 
 
 def test_below_threshold_does_not_chase(tmp_path: Path) -> None:
@@ -226,15 +274,27 @@ def test_quiet_time_is_measured_from_the_last_comment(tmp_path: Path) -> None:
         last_activity_days=0,  # something touched it today...
         last_comment=_comment(40),  # ...but nobody has spoken in 40 days
     )
-    assert "park" in _actions_for(_run(tmp_path, [item]), 5)
+    assert "nudge_reporter" in _actions_for(_run(tmp_path, [item]), 5)
 
 
-def test_stalled_discussion_is_surfaced_never_parked(tmp_path: Path) -> None:
+def test_a_surfaced_discussion_is_not_surfaced_again(tmp_path: Path) -> None:
+    """The summary resets the quiet clock; without the marker the pass would
+    post a fresh summary every fortnight while the maintainer is busy."""
+    item = _item(
+        7,
+        labels=["b"],
+        awaiting="discussion",
+        last_comment=_po_comment(40, "discussion-summary"),
+    )
+    assert "surface_discussion" not in _actions_for(_run(tmp_path, [item]), 7)
+
+
+def test_stalled_discussion_is_surfaced_never_closed(tmp_path: Path) -> None:
     """An open conversation is not an unanswered chase."""
     item = _item(6, labels=["b"], awaiting="discussion", last_comment=_comment(40))
     actions = _actions_for(_run(tmp_path, [item]), 6)
     assert "surface_discussion" in actions
-    assert "park" not in actions
+    assert "close_stale" not in actions
 
 
 def test_label_derived_awaiting_asks_for_the_board_field(tmp_path: Path) -> None:
@@ -491,7 +551,7 @@ def test_a_tier1_bug_is_surfaced_for_autonomous_analysis_even_when_awaiting_repo
     )
     actions = _actions_for(_run(tmp_path, [item]), 681)
     assert "autonomous_analyze" in actions
-    assert "park" not in actions
+    assert "close_stale" not in actions
     assert "nudge_reporter" not in actions
     assert "surface_discussion" not in actions
 
@@ -570,7 +630,7 @@ def test_a_tier1_bug_at_nudge_threshold_is_analyzed_not_nudged(
     actions = _actions_for(_run(tmp_path, [item]), 688)
     assert "autonomous_analyze" in actions
     assert "nudge_reporter" not in actions
-    assert "park" not in actions
+    assert "close_stale" not in actions
 
 
 def test_a_tier1_bug_with_stage2_history_does_not_fire(tmp_path: Path) -> None:
@@ -1833,6 +1893,35 @@ def test_a_fork_with_changes_requested_waits_for_its_contributor(
     assert "contributor" in action["detail"]
 
 
+def test_a_fork_draft_with_changes_requested_waits_for_its_contributor(
+    tmp_path: Path,
+) -> None:
+    """The draft half of the rule above. #879, a contributor's fork draft,
+    was routed to `/implement-issue 952` because its body mentions #952 --
+    a session that cannot push to the fork and has no Step 2/3 context of
+    its own to resume."""
+    pr = _pr(
+        879,
+        isDraft=True,
+        isCrossRepository=True,
+        author={"login": "pookey"},
+        reviewDecision="CHANGES_REQUESTED",
+        reviews=[{"state": "CHANGES_REQUESTED"}],
+    )
+    issue = _item(
+        952,
+        prs=[{"number": 879, "mergeable": "MERGEABLE", "isDraft": True}],
+        column="In Progress",
+        board_status="In Progress",
+    )
+    action = next(
+        a for a in _run(tmp_path, [issue], [pr])["actions"] if a.get("pr") == 879
+    )
+    assert action["action"] == "rework_review"
+    assert "out of draft" in action["detail"]
+    assert "implement-issue" not in action["detail"]
+
+
 def test_three_verdicts_spend_the_automatic_review_budget(tmp_path: Path) -> None:
     """The PO fires reviews without asking, so the spend is capped: three
     verdicts on a PR (APPROVED or CHANGES_REQUESTED; COMMENTED is not one)
@@ -1845,7 +1934,8 @@ def test_three_verdicts_spend_the_automatic_review_budget(tmp_path: Path) -> Non
     ]
     pr = _pr(939, isDraft=False, headRefOid="d", reviews=spent)
     actions = _actions_for(_run(tmp_path, [], [pr]), 939)
-    assert "escalated" in actions
+    # Head "d" is past the last verdict, so the escalation names the push.
+    assert "escalated_new_commits" in actions
     assert "request_review" not in actions
 
 
@@ -1883,7 +1973,64 @@ def test_open_prs_are_fetched_with_their_head_and_source() -> None:
     fetch = fetch[: fetch.index("\nfi")]
     assert "headRefOid" in fetch
     assert "isCrossRepository" in fetch
-    assert "commits" in fetch
+    assert "commits(" in fetch
+
+
+# GitHub rejects a GraphQL query whose worst-case node count exceeds this.
+GITHUB_NODE_LIMIT = 500_000
+
+
+def _graphql_node_cost(query: str) -> int:
+    """Worst-case node count GitHub charges a query: every connection costs the
+    product of its own `first`/`last` and those of every connection above it."""
+    cost, stack, pending, parens = 0, [1], 1, 0
+    for token in re.finditer(r"\b(?:first|last):\s*(\d+)|[{}()]", query):
+        if token.group(1):
+            pending = int(token.group(1))
+        elif token.group(0) in "()":
+            parens += 1 if token.group(0) == "(" else -1
+        elif parens:
+            continue  # an object-valued argument, e.g. orderBy: {...}
+        elif token.group(0) == "{":
+            if pending > 1:
+                cost += stack[-1] * pending
+            stack.append(stack[-1] * pending)
+            pending = 1
+        else:
+            stack.pop()
+    return cost
+
+
+def test_the_live_pr_fetch_stays_under_githubs_node_limit() -> None:
+    """#958: `gh pr list --json commits` expands every commit's `authors`
+    connection -- 100 PRs x 100 commits x 100 authors = 1,000,000 nodes -- and
+    GitHub refused the whole query, so every pass died before reporting. The
+    tests never saw it because they feed PRs through RHYTHM_PRS_FILE. Pin the
+    query shape instead: commits come from a query that names only the fields
+    the staleness check reads, and its cost is computed here."""
+    source = SCRIPT.read_text()
+    fetch = source[source.index("prs=$(gh pr list") :]
+    fetch = fetch[: fetch.index("\nfi")]
+    pr_list = fetch[: fetch.index(")")]
+    assert "commits" not in pr_list, "gh pr list's commits field traverses authors"
+    query = re.search(r"query=['\"](.*?)['\"]", fetch, re.S)
+    assert query, "commits must come from an explicit GraphQL query"
+    assert "author" not in query.group(1)
+    assert 0 < _graphql_node_cost(query.group(1)) <= GITHUB_NODE_LIMIT
+
+
+def test_the_node_cost_estimator_counts_nested_connections() -> None:
+    """The estimator itself, against the query that broke: the gh field
+    expansion of commits is 100 x 100 x 100 nodes."""
+    broken = "{ prs(first: 100) { commits(first: 100) { authors(first: 100) { x } } } }"
+    assert _graphql_node_cost(broken) > GITHUB_NODE_LIMIT
+    # Argument objects are not selection sets: the real query's orderBy must
+    # not swallow pullRequests' own multiplier.
+    ordered = (
+        "{ prs(first: 100, orderBy: {field: X, direction: DESC}) "
+        "{ commits(last: 100) { oid } } }"
+    )
+    assert _graphql_node_cost(ordered) == 100 + 100 * 100
 
 
 def _commit(oid: str, headline: str) -> dict:
@@ -1947,3 +2094,86 @@ def test_a_dismissed_review_is_not_the_last_verdict(tmp_path: Path) -> None:
         reviews=[{"state": "APPROVED"}, {"state": "DISMISSED"}],
     )
     assert _actions_for(_run(tmp_path, [], [pr]), 948) == {"awaiting_maintainer"}
+
+
+def _three_rounds_fork(**over: object) -> dict:
+    """#939's shape: a fork PR, out of draft, three CHANGES_REQUESTED verdicts,
+    the last one on commit "c"."""
+    pr = _pr(
+        939,
+        isDraft=False,
+        isCrossRepository=True,
+        reviewDecision="CHANGES_REQUESTED",
+        headRefOid="c",
+        commits=[
+            _commit("a", "feat: first try"),
+            _commit("b", "fix: address review"),
+            _commit("c", "fix: address re-review"),
+        ],
+        reviews=[
+            {"state": "CHANGES_REQUESTED", "commit": {"oid": "a"}},
+            {"state": "CHANGES_REQUESTED", "commit": {"oid": "b"}},
+            {"state": "CHANGES_REQUESTED", "commit": {"oid": "c"}},
+        ],
+    )
+    pr.update(over)
+    return pr
+
+
+def test_a_push_after_the_last_of_three_rounds_is_a_new_action(
+    tmp_path: Path,
+) -> None:
+    """The hourly gate fingerprints `subject verb`. A contributor push onto a
+    PR already escalated for three rounds changed nothing in that fingerprint,
+    so the gate never started a pass and nobody was told (#962)."""
+    pushed = _three_rounds_fork(
+        headRefOid="d",
+        commits=[
+            _commit("a", "feat: first try"),
+            _commit("b", "fix: address review"),
+            _commit("c", "fix: address re-review"),
+            _commit("d", "fix: address third review"),
+        ],
+    )
+    action = next(
+        a for a in _run(tmp_path, [], [pushed])["actions"] if a.get("pr") == 939
+    )
+    assert action["action"] == "escalated_new_commits"
+    assert action["rank"] == 0
+    assert "waiting for your review" in action["detail"]
+
+
+def test_three_rounds_with_no_push_since_stay_escalated(tmp_path: Path) -> None:
+    actions = _actions_for(_run(tmp_path, [], [_three_rounds_fork()]), 939)
+    assert actions == {"escalated"}
+
+
+def test_a_draft_push_after_three_rounds_stays_escalated(tmp_path: Path) -> None:
+    """A draft belongs to its implement-issue session, not to the
+    maintainer's review queue, so its pushes do not ask for a review."""
+    draft = _three_rounds_fork(
+        isDraft=True,
+        headRefOid="d",
+        commits=[
+            _commit("a", "feat: first try"),
+            _commit("b", "fix: address review"),
+            _commit("c", "fix: address re-review"),
+            _commit("d", "fix: address third review"),
+        ],
+    )
+    assert _actions_for(_run(tmp_path, [], [draft]), 939) == {"escalated"}
+
+
+def test_a_main_merge_after_three_rounds_is_not_a_new_action(tmp_path: Path) -> None:
+    """A merge of main is not new code (the verdict-staleness rule), so it
+    must not wake the gate either."""
+    merged = _three_rounds_fork(
+        headRefOid="m",
+        commits=[
+            _commit("a", "feat: first try"),
+            _commit("b", "fix: address review"),
+            _commit("c", "fix: address re-review"),
+            _commit("m", "Merge branch 'main' into fix/x"),
+        ],
+    )
+    assert _actions_for(_run(tmp_path, [], [merged]), 939) == {"escalated"}

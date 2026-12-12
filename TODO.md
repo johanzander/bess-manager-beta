@@ -34,13 +34,6 @@
 **Description**: Since #875 a banner needs the problem to persist for 3 minutes, and a passing check resets that. A required sensor that alternates fail/pass every 5 minutes shows on the Health page but never on the dashboard. A windowed count (N failures in the last M checks) would cover it.
 
 
-### **A failed period write that landed can still mislead the discharge inhibit**
-
-**Impact**: Low | **Effort**: Small | **Dependencies**: `core/bess/battery_system_manager.py`
-
-**Description**: #875 made the inhibit retry its own failed writes, but a failed period write leaves `_last_applied_discharge_rate` at its old value. If that write landed and the inhibit then activates with a target equal to the old value, the inhibit write is skipped. Needs an "unknown" state that does not trigger a write every minute during an outage.
-
-
 ### **Period retry that never runs leaves only the service-call banner**
 
 **Impact**: Low | **Effort**: Small | **Dependencies**: `core/bess/battery_system_manager.py`
@@ -983,3 +976,12 @@ anything in planned_tou") is now inaccurate for the deferred case. Fix by
 making slot preservation `same_segment`-aware directly, before anything
 relaxes the single-partition assumption (a multi-window-per-period or VPP
 mode would).
+
+## From #962 (escalated_new_commits) review — pre-existing, not addressed
+
+`backlog-rhythm.sh` counts `$rounds` as every CHANGES_REQUESTED ever posted,
+ignoring a later APPROVED. So a PR with three rounds followed by an approval
+covering its head stays `escalated` every tick ("another round will not
+settle it") instead of reaching `mark_ready` / `awaiting_maintainer`, and its
+why-text claims "without an approval". Fix by counting rounds since the last
+APPROVED, or checking for a current approval before the rounds escalation.
