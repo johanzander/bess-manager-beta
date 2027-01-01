@@ -40,7 +40,8 @@ still forces a rate for it, this controller now releases VPP control instead.
   the discharge inhibit's zero rate; holds like IDLE, released at the
   reserve floor like IDLE)
 - SOLAR_STORAGE (rate=0, block_passive_charging=False) -> remote_control
-  disabled (load_first self-use -- battery may absorb solar surplus)
+  disabled (load_first self-use -- battery may absorb solar surplus), or
+  IDLE's +1% hold while the discharge inhibit is active (#868)
 - IDLE (rate=0) -> power=+1%, remote_control ENABLED (battery-first hold,
   per the Growatt VPP protocol V2.01 section 3.5 -- #466: load_first
   self-use discharges the battery to cover house load, but the DP's own
@@ -73,8 +74,12 @@ from typing import ClassVar
 
 from . import time_utils
 from .dp_schedule import DPSchedule
+from .exceptions import SystemConfigurationError
 from .growatt_min_controller import GrowattMinController
-from .ha_api_controller import SOLAX_GROWATT_MIN_TOU_SUFFIXES
+from .ha_api_controller import (
+    SOLAX_GROWATT_MIN_TOU_SUFFIXES,
+    HomeAssistantAPIController,
+)
 from .health_check import perform_health_check
 from .period_target import PeriodTarget
 from .settings import BatterySettings
@@ -278,6 +283,10 @@ class SolaxModbusGrowattController(GrowattMinController):
                 release the hold -- see _intent_to_vpp. Unlike
                 at_reserve_floor it is the plan's decision, not a live
                 reading.
+            inhibit_active: The live discharge inhibit. TOU mode ignores
+                this: there the post-inhibit rate already says it. VPP mode
+                uses it to hold SOLAR_STORAGE (#868), whose rate is 0 with or
+                without the inhibit.
 
         Returns:
             Tuple of (success, error_message). error_message is empty on success.
@@ -292,6 +301,7 @@ class SolaxModbusGrowattController(GrowattMinController):
                 target.at_reserve_floor,
                 target.charge_rate,
                 target.discharge_authorized,
+                target.inhibit_active,
             )
         return self._apply_period_tou(controller, target)
 
@@ -371,10 +381,11 @@ class SolaxModbusGrowattController(GrowattMinController):
         load_tracking_active: bool = False,
         charge_rate: int = 100,
         discharge_authorized: bool = False,
+        inhibit_active: bool = False,
     ) -> tuple[int, bool]:
         """Map (grid_charge, discharge_rate, block_passive_charging,
-        strategic_intent, at_reserve_floor, discharge_authorized) to
-        (power_pct, remote_control_enabled).
+        strategic_intent, at_reserve_floor, discharge_authorized,
+        inhibit_active) to (power_pct, remote_control_enabled).
 
         - grid_charge=True                       -> +charge_rate% (#754 --
           the DP's own planned rate, e.g. throttled below 100 by the fuse
@@ -485,6 +496,14 @@ class SolaxModbusGrowattController(GrowattMinController):
           #413's release below, unchanged. See core/bess/vpp_load_tracking.py.
         - grid_charge=False, rate=0, block=False  -> 0%, remote control DISABLED
           (load_first self-use -- SOLAR_STORAGE, battery may absorb solar)
+        - grid_charge=False, intent=SOLAR_STORAGE, inhibit_active=True -> +1%,
+          remote control ENABLED (#868). The release above also covers any
+          deficit from the battery, so with solar below load it fed the very
+          EV the inhibit is there to keep the battery out of. The rate cannot
+          carry the inhibit here -- it is 0 either way -- so the inhibit is
+          its own input. Releases at the reserve floor like IDLE (#592).
+          How much solar surplus the battery still absorbs under this hold is
+          not hardware-verified (#887); surplus it does not take is exported.
         - grid_charge=False, rate>0 (otherwise, i.e. BATTERY_EXPORT)
           -> -rate% (discharge/export)
         """
@@ -503,6 +522,12 @@ class SolaxModbusGrowattController(GrowattMinController):
                     if at_reserve_floor or discharge_authorized
                     else (1, True)
                 )
+            if (
+                strategic_intent == "SOLAR_STORAGE"
+                and inhibit_active
+                and not at_reserve_floor
+            ):
+                return VPP_HOLD_POWER_PCT, True
             return 0, block_passive_charging
         return -discharge_rate, True
 
@@ -598,6 +623,7 @@ class SolaxModbusGrowattController(GrowattMinController):
         at_reserve_floor: bool = False,
         charge_rate: int = 100,
         discharge_authorized: bool = False,
+        inhibit_active: bool = False,
     ) -> tuple[bool, str]:
         """Write one period's VPP power command.
 
@@ -626,6 +652,7 @@ class SolaxModbusGrowattController(GrowattMinController):
             at_reserve_floor,
             charge_rate=charge_rate,
             discharge_authorized=discharge_authorized,
+            inhibit_active=inhibit_active,
         )
 
         needs_write = remote_control_enabled or (
@@ -1049,4 +1076,86 @@ class SolaxModbusGrowattController(GrowattMinController):
         elif has_warning:
             health_check["status"] = "WARNING"
 
+        return [health_check]
+
+
+class SolaxModbusGrowattSphController(SolaxModbusGrowattController):
+    """GEN3 (SPH) over solax_modbus: always VPP, scaled by the inverter's rating.
+
+    GEN3 and GEN4 read a `vpp_power` percentage against different things
+    (#976). GEN4 uses the battery's limit, which is the base class's default.
+    A GEN3 SPH 10000TL3 with a 6.4 kW battery uses its own 10 kW rating, so
+    that rating is needed to turn planned kW into a percentage. The inverter
+    reports it (30016), but solax_modbus exposes no entity for it, so it is a
+    setting. Evidence: docs/INVERTER_PLATFORMS.md, "Percent base".
+    """
+
+    def __init__(self, battery_settings: BatterySettings) -> None:
+        """GEN3 has no working TOU path, so the control mode is not a choice."""
+        super().__init__(battery_settings, control_mode="vpp")
+
+    def _rated_power_kw(self) -> float:
+        """The inverter's rating. Raises when unset rather than assuming one:
+        a wrong base moves every partial charge and discharge."""
+        rated_kw = self.battery_settings.inverter_rated_power_kw
+        if rated_kw <= 0:
+            raise SystemConfigurationError(
+                message="Growatt SPH (GEN3) control needs the inverter's rated "
+                "power: set 'Inverter Rated Power' in Settings -> Battery (#976)"
+            )
+        return rated_kw
+
+    def discharge_resolution_kw(self, max_discharge_power_kw: float) -> float:
+        """1% of the inverter's rating, not of the battery's limit (#976)."""
+        return self._rated_power_kw() / 100
+
+    def charge_resolution_kw(self, max_charge_power_kw: float) -> float:
+        """1% of the inverter's rating, not of the battery's limit (#976)."""
+        return self._rated_power_kw() / 100
+
+    def _rated_power_status(self) -> tuple[str, str | None]:
+        """Health status and fix-it text for the rating setting."""
+        rated_kw = self.battery_settings.inverter_rated_power_kw
+        limit_kw = self.battery_settings.max_discharge_power_kw
+        if rated_kw <= 0:
+            return "ERROR", (
+                "Set 'Inverter Rated Power' in Settings -> Battery: "
+                "VPP power is a percentage of it"
+            )
+        if rated_kw / 100 > limit_kw:
+            # Even a 1% command exceeds the battery's limit, so nothing can be
+            # planned: almost certainly watts typed into the kW field.
+            return "ERROR", (
+                "'Inverter Rated Power' is far above the battery's power limit. "
+                "Enter it in kW, e.g. 10 for an SPH 10000"
+            )
+        if rated_kw < limit_kw:
+            return "WARNING", (
+                "'Max Charge / Discharge Power' is above the inverter's rated "
+                "power, so BESS plans more than the inverter can deliver. "
+                "Lower it in Settings -> Battery"
+            )
+        return "OK", None
+
+    def check_health(self, controller: HomeAssistantAPIController) -> list:
+        """The shared VPP checks, plus the rating GEN3 cannot run without."""
+        [health_check] = super().check_health(controller)
+        rated_kw = self.battery_settings.inverter_rated_power_kw
+        status, error = self._rated_power_status()
+        health_check["checks"].append(
+            {
+                "name": "Inverter rated power",
+                "key": "inverter_rated_power_kw",
+                "method_name": None,
+                "entity_id": None,
+                "status": status,
+                "rawValue": rated_kw,
+                "displayValue": f"{rated_kw:g} kW" if rated_kw > 0 else "Not set",
+                "error": error,
+            }
+        )
+        if status == "ERROR" or (
+            status == "WARNING" and health_check["status"] == "OK"
+        ):
+            health_check["status"] = status
         return [health_check]

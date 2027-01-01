@@ -34,6 +34,7 @@ from core.bess.dp_battery_algorithm import (
     POWER_TOLERANCE_KW,
     PeriodFlows,
     _ac_flows,
+    _charge_limited_settings,
     _compute_reward,
     _effective_ac_cap_kwh,
     _soe_floor,
@@ -779,6 +780,8 @@ def select_action(
     home = period_inputs.home_consumption[t]
     solar = period_inputs.solar_production[t]
     ac_cap_kwh = _effective_ac_cap_kwh(battery_settings, dt)
+    charge_step_kw = period_inputs.capabilities.charge_rate_step_kw(battery_settings)
+    charge_settings = _charge_limited_settings(battery_settings, period_max_charge)
 
     # Candidates are gathered first, then filtered against the import cap
     # (#429), so the cap's "constrain, don't raise" floor -- the minimum
@@ -795,12 +798,13 @@ def select_action(
             else _state_transition(
                 soe,
                 power,
-                battery_settings,
+                charge_settings,
                 dt,
                 solar_production=solar,
                 home_consumption=home,
                 ac_cap_kwh=ac_cap_kwh,
                 import_cap_kwh=import_cap_kwh,
+                charge_step_kw=charge_step_kw,
             )
         )
         # See _soe_floor's docstring (#233): the feasible floor for this
@@ -817,13 +821,14 @@ def select_action(
             next_soe=next_soe,
             period=t,
             home_consumption=home,
-            battery_settings=battery_settings,
+            battery_settings=charge_settings,
             dt=dt,
             solar_production=solar,
             buy_price=period_inputs.buy_price,
             sell_price=period_inputs.sell_price,
             cost_basis=cost_basis,
             import_cap_kwh=import_cap_kwh,
+            charge_step_kw=charge_step_kw,
         )
         candidates.append(
             Candidate(

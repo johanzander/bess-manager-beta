@@ -30,7 +30,7 @@ For the reasoning model and economics behind the algorithm's decisions — not j
 **Key Methods**:
 
 ```python
-def update_battery_schedule(current_period: int, prepare_next_day: bool = False) -> None
+def update_battery_schedule(prepare_next_day: bool = False) -> bool
 def adjust_charging_power() -> None
 def update_settings(settings: dict) -> None
 def get_current_daily_view(current_period: int | None = None) -> DailyView
@@ -163,6 +163,11 @@ class StoredSchedule:
     optimization_period: int
     optimization_result: OptimizationResult
 ```
+
+**Retention**: Storing a result drops those that neither cover today or later nor
+were made today, so the store does not grow with uptime. Yesterday's 23:55
+next-day run is kept: it is the only plan for the quarters before today's first
+re-plan. Lookups go through an index keyed by the period's start instant.
 
 **Key Features**:
 
@@ -303,7 +308,7 @@ The DP algorithm uses **backward induction** to find the globally optimal batter
 
 **Actions**: Discretized charge/discharge power levels, filtered by physical constraints (available energy, remaining capacity, power limits, temperature derating).
 
-**Temperature derating**: on cold days, max charge power can be capped below the configured limit via a weather-forecast-driven derating curve (`core/bess/battery_system_manager.py:1917-1966`, `_get_temperature_derated_charge_limits`). If the weather entity isn't configured, this silently returns no derating rather than failing — an installation without a weather entity behaves as if derating doesn't exist, by design, not by error.
+**Temperature derating**: on cold days, max charge power can be capped below the configured limit via a weather-forecast-driven derating curve (`core/bess/battery_system_manager.py:1917-1966`, `_get_temperature_derated_charge_limits`). If the weather entity isn't configured, this silently returns no derating rather than failing — an installation without a weather entity behaves as if derating doesn't exist, by design, not by error. The limit applies to grid and solar charging in the plan; the inverter is still asked for the power it would have had without it (within the import cap), and the battery's BMS does the limiting.
 
 **`charging_power_rate` limitation**: this settings-page value only seeds the initial charge-power target before the first control cycle; every cycle after that, `adjust_charging_power()` (`core/bess/battery_system_manager.py:2037-2064`) derives the actual hardware rate from `INTENT_TO_CONTROL` (always 0% or 100%), never re-reading the configured percentage. Tracked as a known bug in `TODO.md`, not a documented feature.
 
@@ -375,7 +380,7 @@ The InverterController converts action intents into hardware-specific schedules.
 
 **Why SOLAR_EXPORT uses load_first (not grid_first)**: Solar exports naturally in `load_first` when generation exceeds consumption — no special inverter mode is needed. `SOLAR_EXPORT` exists as a distinct intent purely for UI display (distinguishing "solar actively exporting" from "nothing happening"). Using `grid_first` for battery-idle periods would lock the inverter in a mode that prevents the battery from supporting house load during temporary solar deficits.
 
-**VPP-style control is the exception to this table** (`SolaxModbusGrowattController` `control_mode="vpp"`, `SolaxController`): these platforms have no `charge_rate` register at all (`supports_charge_rate_control=False`), so `load_first` vs. `grid_first` isn't selected via a persistent TOU mode the way it is here — it's chosen per-period from signals threaded through `InverterController.apply_period`: a `block_passive_charging` signal (derived from this same table's `charge_rate` column: `0` → block) distinguishes `SOLAR_EXPORT` from `SOLAR_STORAGE`/`IDLE`, and a `strategic_intent` signal distinguishes `LOAD_SUPPORT` from `BATTERY_EXPORT` — both intents share identical `(grid_charge, discharge_rate)` values from the table above, but `SolaxModbusGrowattController`'s VPP mode releases control entirely for `LOAD_SUPPORT` (`vpp_remote_control` disabled, falling back to the inverter's own `load_first` self-consumption) rather than forcing a fixed `grid_first` rate the way `BATTERY_EXPORT` still does (issue #413), except at a zero discharge rate (the discharge inhibit), where it holds `battery_first` like `IDLE` (issue #881). See
+**VPP-style control is the exception to this table** (`SolaxModbusGrowattController` `control_mode="vpp"`, `SolaxController`): these platforms have no `charge_rate` register at all (`supports_charge_rate_control=False`), so `load_first` vs. `grid_first` isn't selected via a persistent TOU mode the way it is here — it's chosen per-period from signals threaded through `InverterController.apply_period`: a `block_passive_charging` signal (derived from this same table's `charge_rate` column: `0` → block) distinguishes `SOLAR_EXPORT` from `SOLAR_STORAGE`/`IDLE`, and a `strategic_intent` signal distinguishes `LOAD_SUPPORT` from `BATTERY_EXPORT` — both intents share identical `(grid_charge, discharge_rate)` values from the table above, but `SolaxModbusGrowattController`'s VPP mode releases control entirely for `LOAD_SUPPORT` (`vpp_remote_control` disabled, falling back to the inverter's own `load_first` self-consumption) rather than forcing a fixed `grid_first` rate the way `BATTERY_EXPORT` still does (issue #413), except at a zero discharge rate (the discharge inhibit), where it holds `battery_first` like `IDLE` (issue #881). `SOLAR_STORAGE`, whose rate is always zero, gets the same hold from the live inhibit itself (issue #868). See
 [`docs/INVERTER_PLATFORMS.md`](INVERTER_PLATFORMS.md)'s "SOLAR_EXPORT semantics" section and
 [`docs/superpowers/specs/2026-07-20-vpp-passive-charge-block-design.md`](https://github.com/johanzander/bess-manager/blob/main/docs/superpowers/specs/2026-07-20-vpp-passive-charge-block-design.md)
 for the full VPP-mode design (issue #355).

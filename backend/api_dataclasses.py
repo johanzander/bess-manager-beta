@@ -378,6 +378,22 @@ class APISnapshotComparison:
 
 
 @dataclass
+class APIForceMode:
+    """User override of the optimizer plan; mode is None when not forced."""
+
+    active: bool
+    mode: str | None
+    activated_at: str | None
+    supported_modes: list[str]
+
+
+class APIForceModeRequest(BaseModel):
+    """Request body for PUT /api/force-mode."""
+
+    mode: str
+
+
+@dataclass
 class APIDashboardHourlyData:
     """Dashboard hourly data with canonical FormattedValue interface."""
 
@@ -1181,6 +1197,8 @@ class APISetupCompletePayload(BaseModel):
     maxSoc: float | None = None
     maxChargeDischargePower: float | None = None
     cycleCost: float | None = None
+    # Inverter rated power (kW): Growatt GEN3's VPP percent base (#976)
+    inverterRatedPowerKw: float | None = None
     # Home settings
     currency: str | None = None
     consumption: float | None = None

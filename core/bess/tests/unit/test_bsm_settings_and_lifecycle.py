@@ -228,6 +228,22 @@ class TestSwitchControlMode:
         system.switch_inverter_platform("solax_modbus_growatt_sph")
         assert system.control_mode == "vpp"
 
+    def test_gen3_and_gen4_scale_vpp_power_differently(
+        self, system: BatterySystemManager
+    ) -> None:
+        """GEN3 by the inverter's rating, GEN4 by the battery's limit (#976)."""
+        system.battery_settings.update(
+            max_charge_power_kw=6.4, inverter_rated_power_kw=10.0
+        )
+        system.switch_inverter_platform("solax_modbus_growatt_sph")
+        assert system._inverter_controller is not None
+        gen3 = system._inverter_controller.charge_resolution_kw(6.4)
+        system.switch_inverter_platform("solax_modbus_growatt_min")
+        system.switch_control_mode("vpp")
+        assert system._inverter_controller is not None
+        gen4 = system._inverter_controller.charge_resolution_kw(6.4)
+        assert (gen3, gen4) == pytest.approx((0.1, 0.064))
+
     def test_gen3_rejects_tou(self, system):
         system.switch_inverter_platform("solax_modbus_growatt_sph")
         with pytest.raises(SystemConfigurationError):
@@ -707,7 +723,7 @@ class TestRefreshHealthCheck:
                 return_value=healthy_result,
             ),
             patch.object(
-                system, "update_battery_schedule", return_value=True
+                system, "_update_battery_schedule", return_value=True
             ) as mock_update,
         ):
             system.refresh_health_check()
@@ -725,7 +741,7 @@ class TestRefreshHealthCheck:
                 "core.bess.battery_system_manager.run_system_health_checks",
                 return_value=healthy_result,
             ),
-            patch.object(system, "update_battery_schedule") as mock_update,
+            patch.object(system, "_update_battery_schedule") as mock_update,
         ):
             system.refresh_health_check()
 
@@ -758,7 +774,7 @@ class TestRefreshHealthCheck:
                 "core.bess.battery_system_manager.run_system_health_checks",
                 return_value=healthy_result,
             ),
-            patch.object(system, "update_battery_schedule") as mock_update,
+            patch.object(system, "_update_battery_schedule") as mock_update,
         ):
             system._run_health_check()
 
@@ -1669,14 +1685,14 @@ class TestNotApplyBranchRefreshesCurrentSchedule:
 
             mock_apply_schedule.side_effect = fake_apply_schedule
 
-            assert system.update_battery_schedule(0, prepare_next_day=False) is True
+            assert system._update_battery_schedule(0, prepare_next_day=False) is True
             assert system._inverter_controller.current_schedule is first_schedule
 
             # Second cycle: should_apply=False (TOU/VPP intents unchanged),
             # but the DP produced different action magnitudes. The not-apply
             # branch must still refresh current_schedule so the next
             # _apply_period_schedule call reads the fresh actions.
-            assert system.update_battery_schedule(1, prepare_next_day=False) is True
+            assert system._update_battery_schedule(1, prepare_next_day=False) is True
 
         assert system._inverter_controller.current_schedule is second_schedule
         assert system._inverter_controller.current_schedule.actions == [5.0, 6.0]
@@ -1711,7 +1727,7 @@ class TestNotApplyBranchRefreshesCurrentSchedule:
                 "core.bess.battery_system_manager.print_optimization_results"
             ) as mock_print,
         ):
-            assert system.update_battery_schedule(0, prepare_next_day=False) is True
+            assert system._update_battery_schedule(0, prepare_next_day=False) is True
 
         mock_log.assert_called_once_with(0)
         mock_print.assert_called_once()
@@ -1797,7 +1813,7 @@ class TestNotApplyBranchRefreshesCurrentSchedule:
                 "core.bess.battery_system_manager.print_optimization_results"
             ) as mock_print,
         ):
-            assert system.update_battery_schedule(0, prepare_next_day=False) is True
+            assert system._update_battery_schedule(0, prepare_next_day=False) is True
 
         mock_log.assert_called_once_with(0)
         mock_print.assert_called_once()
@@ -1832,7 +1848,7 @@ class TestNotApplyBranchRefreshesCurrentSchedule:
                 "core.bess.battery_system_manager.print_optimization_results"
             ) as mock_print,
         ):
-            assert system.update_battery_schedule(0, prepare_next_day=False) is True
+            assert system._update_battery_schedule(0, prepare_next_day=False) is True
 
         mock_log.assert_not_called()
         mock_print.assert_not_called()
@@ -2074,8 +2090,8 @@ class TestQuietCycleReconcilesHardware:
         with patch.object(
             system._inverter_controller, "reconcile_hardware", return_value=(0, 0)
         ) as reconcile:
-            system.update_battery_schedule(current_period=10)
-            system.update_battery_schedule(current_period=10)
+            system._update_battery_schedule(current_period=10)
+            system._update_battery_schedule(current_period=10)
 
         assert (
             reconcile.called
@@ -2089,14 +2105,14 @@ class TestQuietCycleReconcilesHardware:
         the next cycle has already retried and cleared the flag, which is the
         mechanism working rather than the failure being lost.
         """
-        system.update_battery_schedule(current_period=10)  # first cycle applies
+        system._update_battery_schedule(current_period=10)  # first cycle applies
 
         with patch.object(
             system._inverter_controller,
             "reconcile_hardware",
             side_effect=Exception("Growatt device_id not configured"),
         ):
-            system.update_battery_schedule(current_period=10)  # quiet cycle
+            system._update_battery_schedule(current_period=10)  # quiet cycle
 
         assert (
             system._hardware_write_pending is True
@@ -2131,7 +2147,7 @@ class TestOptimizerReadsPriceCacheOnly:
         with patch.object(
             system._price_manager.price_source, "get_prices_for_date"
         ) as fetch:
-            system.update_battery_schedule(current_period=60)
+            system._update_battery_schedule(current_period=60)
 
         assert not fetch.called, "optimizer fetched prices instead of reading the cache"
 

@@ -31,6 +31,7 @@ OWNED_SECTIONS = (
     "sensors",
     "ai_analyst",
     "demo_mode",
+    "force_mode",
 )
 
 # All valid inverter platform IDs.
@@ -616,6 +617,7 @@ class SettingsStore:
                 "shared": {},
             },
             "demo_mode": {"enabled": False},
+            "force_mode": {"mode": None, "activated_at": None},
         }
 
     def _migrate_schema(self) -> None:
@@ -634,6 +636,7 @@ class SettingsStore:
             FREE_IMPORT_PRICE,
             INVERTER_AC_POWER_MARGIN,
             INVERTER_MAX_AC_POWER_KW,
+            INVERTER_RATED_POWER_KW,
             POWER_DOWN_EXPORT_KW,
             POWER_DOWN_EXPORT_MINUTES,
             SPOT_MULTIPLIER,
@@ -691,6 +694,7 @@ class SettingsStore:
                 ("efficiency_discharge", BATTERY_EFFICIENCY_DISCHARGE),
                 ("inverter_max_ac_power_kw", INVERTER_MAX_AC_POWER_KW),
                 ("inverter_ac_power_margin", INVERTER_AC_POWER_MARGIN),
+                ("inverter_rated_power_kw", INVERTER_RATED_POWER_KW),
             ):
                 if key not in battery:
                     battery[key] = default
@@ -892,6 +896,11 @@ class SettingsStore:
         # --- demo_mode section (added v9.5) ---
         if "demo_mode" not in self.data:
             self.data["demo_mode"] = {"enabled": False}
+            changed = True
+
+        # --- force_mode section (user override of the plan) ---
+        if "force_mode" not in self.data:
+            self.data["force_mode"] = {"mode": None, "activated_at": None}
             changed = True
 
         # --- ai_analyst: rewrite deprecated Claude 4.0 launch model IDs ---

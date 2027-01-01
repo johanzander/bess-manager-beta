@@ -18,7 +18,9 @@
 # pass reads the whole list.
 #
 # The fingerprint is each action's subject and verb (`PR #939 rework_review`),
-# never its `why:` line, which carries day counts that change daily.
+# never its `why:` line, which carries day counts that change daily. An action
+# about a reply also carries when it was posted (`##880 unanswered_reply @...`),
+# so a newer reply on the same issue is new.
 #
 # Schedule it (macOS; launchd runs missed jobs after sleep, cron does not):
 #   see the install lines at the top of
@@ -73,19 +75,24 @@ fi
 
 # The pass logic (this gate, the rhythm script, the backlog skill) comes from
 # this checkout, which nothing else updates. The rhythm pass reports when it is
-# behind (and has already fetched); fast-forward only when that cannot lose
-# anything -- on main with a clean tree -- and otherwise say so in the log.
-if tooling=$(printf '%s\n' "$out" | grep -m1 '^  TOOLING '); then
+# behind (it reads the remote through the GitHub API, so it does not fetch);
+# fetch and fast-forward only when that cannot lose anything -- on main with a
+# clean tree -- and otherwise say so in the log. A `TOOLING freshness unknown`
+# line (the check could not run) is logged as-is: nothing to fast-forward to.
+if tooling=$(printf '%s\n' "$out" | grep -m1 '^  TOOLING [0-9]'); then
     if [ "$(git branch --show-current)" = main ] \
             && [ -z "$(git status --porcelain -uno)" ] \
+            && git fetch --quiet origin main >/dev/null 2>&1 \
             && git merge --quiet --ff-only origin/main >/dev/null 2>&1; then
         echo "$(stamp) fast-forwarded the checkout to origin/main" >> "$log"
     else
-        echo "$(stamp) STALE TOOLING, not updated (not a clean main checkout):$tooling" >> "$log"
+        echo "$(stamp) STALE TOOLING, not updated (not a clean main checkout, or the fetch failed):$tooling" >> "$log"
     fi
+elif tooling=$(printf '%s\n' "$out" | grep -m1 '^  TOOLING freshness unknown'); then
+    echo "$(stamp)$tooling" >> "$log"
 fi
 
-current=$(printf '%s\n' "$out" | grep -E '^  (PR #|##)[0-9]+ [a-z_]+$' | sed 's/^  //' | sort -u)
+current=$(printf '%s\n' "$out" | grep -E '^  (PR #|##)[0-9]+ [a-z_]+( @[0-9TZ:-]+)?$' | sed 's/^  //' | sort -u)
 touch "$state/last"
 new=$(comm -13 "$state/last" <(printf '%s\n' "$current" | sed '/^$/d'))
 

@@ -132,6 +132,10 @@ export interface BatterySettings {
   inverterMaxAcPowerKw: number;     // kW total AC output cap
   inverterAcPowerMargin: number; // 0-1 model-side haircut on the cap
 
+  // Inverter rated power (kW): Growatt GEN3's VPP percent base (#976).
+  // 0 = not set; required on GEN3, unused elsewhere.
+  inverterRatedPowerKw: number;
+
   // PV export-limit curtailment (issue #269) — opt-in, requires a grid
   // CT/smart meter and a platform with export-limit register support.
   exportCurtailmentEnabled: boolean;
@@ -307,6 +311,13 @@ export type ControlModel = 'tou_register' | 'vpp_power' | 'period_list';
 
 
 
+
+export interface ForceModeState {
+  active: boolean;
+  mode: string | null;
+  activatedAt: string | null;
+  supportedModes: string[];
+}
 
 /** Insights → Performance: one week or month against perfect hindsight. */
 export interface HindsightEnergy {

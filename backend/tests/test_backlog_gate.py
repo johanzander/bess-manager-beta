@@ -114,6 +114,17 @@ def test_a_resolved_action_that_recurs_is_new_again(tmp_path: Path) -> None:
     assert len(gate.passes()) == 2
 
 
+def test_a_newer_reply_on_a_listed_issue_starts_a_pass(tmp_path: Path) -> None:
+    """A second reply on an issue still listed for the first one is new
+    evidence (#983); the same reply an hour later is not."""
+    gate = Gate(tmp_path)
+    gate.run(_rhythm("880 unanswered_reply @2026-12-15T11:57:00Z"))
+    gate.run(_rhythm("880 unanswered_reply @2026-12-15T11:57:00Z"))
+    assert len(gate.passes()) == 1
+    gate.run(_rhythm("880 unanswered_reply @2026-12-18T08:00:00Z"))
+    assert len(gate.passes()) == 2
+
+
 def test_nothing_due_costs_nothing(tmp_path: Path) -> None:
     gate = Gate(tmp_path)
     proc = gate.run("RHYTHM: nothing due.\n  WIP 1/3\n")
@@ -176,3 +187,16 @@ def test_a_pass_that_keeps_failing_is_not_bought_every_hour(tmp_path: Path) -> N
     assert "GAVE UP" in (gate.state / "gate.log").read_text()
     gate.run(_rhythm("PR #939 rework_review", "PR #961 request_review"))
     assert len(gate.passes()) == 3, "a new action is worth trying again"
+
+
+def test_an_unknown_tooling_freshness_is_logged_not_fast_forwarded(
+    tmp_path: Path,
+) -> None:
+    """Only a behind-count triggers the fetch + fast-forward; a check that
+    could not run is surfaced in the log instead."""
+    gate = Gate(tmp_path)
+    line = "  TOOLING freshness unknown -- gh api could not list main commits"
+    gate.run(f"RHYTHM: nothing due.\n  WIP 1/3\n{line}\n")
+    log = (gate.state / "gate.log").read_text()
+    assert line in log
+    assert "fast-forwarded" not in log and "STALE TOOLING" not in log

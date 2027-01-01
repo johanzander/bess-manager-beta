@@ -56,6 +56,7 @@ __all__ = [
 
 
 import logging
+from copy import copy
 from dataclasses import dataclass
 from enum import Enum
 
@@ -196,6 +197,23 @@ def _effective_ac_cap_kwh(battery_settings: BatterySettings, dt: float) -> float
         * (1.0 - battery_settings.inverter_ac_power_margin)
         * dt
     )
+
+
+def _charge_step_kwh(charge_step_kw: float | None, dt: float) -> float:
+    """The charge lattice step (kWh per period) an import-capped grid charge
+    is floored onto -- `PlatformCapabilities.charge_rate_step_kw` times `dt`.
+
+    Required wherever an import cap is applied: the step is the platform's
+    declaration (#976 -- on Growatt GEN3 it is 1% of the inverter's rating,
+    not of the battery's limit), and the command is ceiled on the same
+    lattice, so a guessed step lets the written rate overshoot the cap.
+    """
+    if charge_step_kw is None:
+        raise ValueError(
+            "an import cap needs the platform's charge step "
+            "(PlatformCapabilities.charge_rate_step_kw) -- see #976"
+        )
+    return charge_step_kw * dt
 
 
 def _effective_import_cap_kwh(
@@ -398,6 +416,30 @@ class PeriodFlows:
     energy_stored: float
 
 
+def _charge_limited_settings(
+    battery_settings: BatterySettings, period_max_charge: float | None
+) -> BatterySettings:
+    """The settings one period's charge physics run under: the nominal ones, with
+    the charge rate cut to the period's limit (temperature derating).
+
+    Every charge formula -- `_period_flows`, `_state_transition`, the two numpy
+    mirrors and the PWL seeds -- reads its rate from `max_charge_power_kw`, so
+    limiting it here is what makes them all agree. It binds solar as well as grid
+    charging: the battery accepts no more either way.
+
+    Command lattices must still come from the *nominal* settings: a rate register
+    is a percentage of the nominal power, whatever the temperature.
+    """
+    if (
+        period_max_charge is None
+        or period_max_charge >= battery_settings.max_charge_power_kw
+    ):
+        return battery_settings
+    limited = copy(battery_settings)
+    limited.max_charge_power_kw = period_max_charge
+    return limited
+
+
 def _period_flows(
     power: float,
     soe: float,
@@ -407,6 +449,7 @@ def _period_flows(
     battery_settings: BatterySettings,
     dt: float,
     import_cap_kwh: float | None = None,
+    charge_step_kw: float | None = None,
 ) -> PeriodFlows:
     """Derive one candidate action's complete flow set -- the only place a
     planned period's *reported and priced* flows are computed.
@@ -472,7 +515,7 @@ def _period_flows(
                 lattice_grid_charge(
                     solar_to_battery,
                     grid_to_battery,
-                    battery_settings.max_charge_power_kw / 100 * dt,
+                    _charge_step_kwh(charge_step_kw, dt),
                 )
             )
         energy_stored = (
@@ -539,6 +582,7 @@ def _state_transition(
     home_consumption: float,
     ac_cap_kwh: float | None = None,
     import_cap_kwh: float | None = None,
+    charge_step_kw: float | None = None,
 ) -> float:
     """
     Calculate the next state of energy based on current SOE and power action.
@@ -598,7 +642,7 @@ def _state_transition(
                 lattice_grid_charge(
                     solar_to_battery,
                     grid_to_battery,
-                    battery_settings.max_charge_power_kw / 100 * dt,
+                    _charge_step_kwh(charge_step_kw, dt),
                 )
             )
         charge_energy = (
@@ -640,6 +684,7 @@ def _state_transition_grid(
     home_consumption: float,
     ac_cap_kwh: float | None = None,
     import_cap_kwh: float | None = None,
+    charge_step_kw: float | None = None,
 ) -> np.ndarray:
     """Vectorized form of `_state_transition` for the DP backward pass.
 
@@ -679,7 +724,7 @@ def _state_transition_grid(
         grid_to_battery = lattice_grid_charge(
             solar_to_battery,
             grid_to_battery,
-            battery_settings.max_charge_power_kw / 100 * dt,
+            _charge_step_kwh(charge_step_kw, dt),
         )
     store_charge_energy = (solar_to_battery + grid_to_battery) * eff_charge
     store_next_soe = np.minimum(max_soe, soe + store_charge_energy)
@@ -718,6 +763,7 @@ def _compute_reward_grid(
     current_sell_price: float,
     solar_production: float,
     import_cap_kwh: float | None = None,
+    charge_step_kw: float | None = None,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """Vectorized form of `_compute_reward`'s reward calculation.
 
@@ -779,7 +825,7 @@ def _compute_reward_grid(
         grid_to_battery = lattice_grid_charge(
             solar_to_battery,
             grid_to_battery,
-            battery_settings.max_charge_power_kw / 100 * dt,
+            _charge_step_kwh(charge_step_kw, dt),
         )
     energy_stored_store = (solar_to_battery + grid_to_battery) * eff_charge
     battery_wear_cost_store = energy_stored_store * cycle_cost
@@ -847,6 +893,7 @@ def _compute_reward(
     solar_production: float,
     cost_basis: float,
     import_cap_kwh: float | None = None,
+    charge_step_kw: float | None = None,
 ) -> tuple[float, float, PeriodFlows]:
     """Hot-path reward computation — prices the period's `PeriodFlows` record.
 
@@ -882,6 +929,7 @@ def _compute_reward(
         battery_settings=battery_settings,
         dt=dt,
         import_cap_kwh=import_cap_kwh,
+        charge_step_kw=charge_step_kw,
     )
     reward, new_cost_basis = _price_flows(
         flows=flows,
@@ -1010,6 +1058,43 @@ def _price_flows(
     return -total_cost, new_cost_basis
 
 
+def _record_charge_commands(
+    period_data: list[PeriodData],
+    actions: list[float],
+    battery_settings: BatterySettings,
+    dt: float,
+    max_charge_power_per_period: list[float],
+    import_cap_kwh: list[float | None] | None,
+    charge_step_kw: float,
+) -> None:
+    """Record what to ask the inverter for where temperature derating holds the
+    plan below it.
+
+    The derated rate is an estimate of what the battery will accept, not a limit
+    BESS has to enforce: the battery's own BMS does that. Commanding the estimate
+    would turn a pessimistic curve into slower charging, so the command is the
+    charge the period would have had without it. That still carries the import cap,
+    which nothing physical enforces.
+    """
+    for t, (pd, action) in enumerate(zip(period_data, actions, strict=True)):
+        if (
+            action <= POWER_TOLERANCE_KW
+            or max_charge_power_per_period[t] >= battery_settings.max_charge_power_kw
+        ):
+            continue
+        pd.decision.charge_command_kwh = _period_flows(
+            power=action,
+            soe=pd.energy.battery_soe_start,
+            next_soe=pd.energy.battery_soe_end,
+            home_consumption=pd.energy.home_consumption,
+            solar_production=pd.energy.solar_production,
+            battery_settings=battery_settings,
+            dt=dt,
+            import_cap_kwh=import_cap_kwh[t] if import_cap_kwh is not None else None,
+            charge_step_kw=charge_step_kw,
+        ).battery_charged
+
+
 def _record_marginal_value(
     decision,
     *,
@@ -1045,10 +1130,10 @@ def _record_marginal_value(
     at cell boundaries, and the gate reads that number raw. It now reads the
     interpolant like every other consumer.
 
-    #683 then widened *how much* of the interpolant it reads: one cell is a poor
-    estimate of a staircase, so the price is taken across the whole span a
-    delivery consumes (`_value_of_delivering_below`). That reading is per kWh
-    delivered, which is why the comparison below carries no efficiency factor.
+    #683 then widened *how much* of the interpolant it reads: the price is taken
+    across the whole span a delivery consumes (`_value_of_delivering_below`). That
+    reading is per kWh delivered, which is why the comparison below carries no
+    efficiency factor.
 
     A discharge-blocked period (#936, a grid_only block) records its shadow
     price but never authorizes: the write path lifts the discharge ceiling and
@@ -1425,6 +1510,7 @@ def _run_dynamic_programming(
     discharge_feasible = ~is_discharge | (np.abs(power_row) <= max_discharge_power)
 
     ac_cap_kwh = _effective_ac_cap_kwh(battery_settings, dt)
+    charge_step_kw = capabilities.charge_rate_step_kw(battery_settings)
 
     # Backward induction
     for t in reversed(range(horizon)):
@@ -1441,6 +1527,7 @@ def _run_dynamic_programming(
         period_discharge_blocked = (
             discharge_blocked is not None and discharge_blocked[t]
         )
+        period_settings = _charge_limited_settings(battery_settings, period_max_charge)
         if period_max_charge is not None:
             charge_feasible = charge_feasible_base & (
                 ~is_charge | (power_row <= period_max_charge)
@@ -1486,12 +1573,13 @@ def _run_dynamic_programming(
         next_soe = _state_transition_grid(
             soe_col,
             power_row,
-            battery_settings,
+            period_settings,
             dt,
             solar_production=solar_production[t],
             home_consumption=home_consumption[t],
             ac_cap_kwh=ac_cap_kwh,
             import_cap_kwh=period_import_cap,
+            charge_step_kw=charge_step_kw,
         )
         feasible &= (next_soe >= min_soe_kwh) & (next_soe <= max_soe_kwh)
 
@@ -1500,12 +1588,13 @@ def _run_dynamic_programming(
             soe_col,
             next_soe,
             home_consumption=home_consumption[t],
-            battery_settings=battery_settings,
+            battery_settings=period_settings,
             dt=dt,
             current_buy_price=buy_price[t],
             current_sell_price=sell_price[t],
             solar_production=solar_production[t],
             import_cap_kwh=period_import_cap,
+            charge_step_kw=charge_step_kw,
         )
 
         effective_import_cap = None
@@ -1522,10 +1611,7 @@ def _run_dynamic_programming(
             effective_import_cap = np.maximum(period_import_cap, floor_grid_imported)
             feasible &= grid_imported <= effective_import_cap + 1e-9
 
-        next_i = np.round((next_soe - min_soe_kwh) / SOE_STEP_KWH).astype(np.int64)
-        next_i = np.clip(next_i, 0, n_states - 1)
-
-        value = reward + V[t + 1][next_i]
+        value = reward + _interpolate_value_grid(V[t + 1], next_soe, battery_settings)
 
         # The SOLAR_EXPORT bypass and residual-cover columns below, each as
         # (value, feasible, grid_exported) per state. They are folded into
@@ -1566,12 +1652,13 @@ def _run_dynamic_programming(
                     soe_col,
                     soe_col,
                     home_consumption=home_consumption[t],
-                    battery_settings=battery_settings,
+                    battery_settings=period_settings,
                     dt=dt,
                     current_buy_price=buy_price[t],
                     current_sell_price=sell_price[t],
                     solar_production=solar_production[t],
                     import_cap_kwh=period_import_cap,
+                    charge_step_kw=charge_step_kw,
                 )
             )
             value_bypass = reward_bypass.reshape(-1) + V[t + 1][np.arange(n_states)]
@@ -1606,12 +1693,13 @@ def _run_dynamic_programming(
             next_soe_cover = _state_transition_grid(
                 soe_col,
                 cover_col,
-                battery_settings,
+                period_settings,
                 dt,
                 solar_production=solar_production[t],
                 home_consumption=home_consumption[t],
                 ac_cap_kwh=ac_cap_kwh,
                 import_cap_kwh=period_import_cap,
+                charge_step_kw=charge_step_kw,
             )
             cover_feasible &= (
                 (next_soe_cover >= min_soe_kwh) & (next_soe_cover <= max_soe_kwh)
@@ -1622,12 +1710,13 @@ def _run_dynamic_programming(
                     soe_col,
                     next_soe_cover,
                     home_consumption=home_consumption[t],
-                    battery_settings=battery_settings,
+                    battery_settings=period_settings,
                     dt=dt,
                     current_buy_price=buy_price[t],
                     current_sell_price=sell_price[t],
                     solar_production=solar_production[t],
                     import_cap_kwh=period_import_cap,
+                    charge_step_kw=charge_step_kw,
                 )
             )
             if effective_import_cap is not None:
@@ -1635,11 +1724,9 @@ def _run_dynamic_programming(
                     grid_imported_cover.reshape(-1)
                     <= effective_import_cap.reshape(-1) + 1e-9
                 )
-            next_i_cover = np.round(
-                (next_soe_cover - min_soe_kwh) / SOE_STEP_KWH
-            ).astype(np.int64)
-            next_i_cover = np.clip(next_i_cover, 0, n_states - 1).reshape(-1)
-            value_cover = reward_cover.reshape(-1) + V[t + 1][next_i_cover]
+            value_cover = reward_cover.reshape(-1) + _interpolate_value_grid(
+                V[t + 1], next_soe_cover.reshape(-1), battery_settings
+            )
             extra_columns.append(
                 (value_cover, cover_feasible, grid_exported_cover.reshape(-1))
             )
@@ -1739,6 +1826,29 @@ def _interpolate_value(
     return V_row[lo] * (1 - frac) + V_row[hi] * frac
 
 
+def _interpolate_value_grid(
+    V_row: np.ndarray, soe: np.ndarray, battery_settings: BatterySettings
+) -> np.ndarray:
+    """`_interpolate_value` over an array of SoEs, for the backward pass.
+
+    Snapping to the nearest grid point here instead loses the conversion loss
+    of any small action: delivering one step consumes `1/eta` = 1.05 cells,
+    which rounds to 1. Spread over enough periods the battery then looks
+    lossless, V's slope comes out `1/eta` too steep, and the plan holds energy
+    back for a price that exists nowhere in the horizon.
+
+    States off the grid are clamped, not extrapolated: the backward pass masks
+    them as infeasible, so their value is never read.
+    """
+    idx = (soe - battery_settings.min_soe_kwh) / SOE_STEP_KWH
+    idx = np.clip(idx, 0.0, len(V_row) - 1)
+    lo = idx.astype(np.int64)
+    hi = np.minimum(lo + 1, len(V_row) - 1)
+    frac = idx - lo
+    value: np.ndarray = V_row[lo] * (1 - frac) + V_row[hi] * frac
+    return value
+
+
 def _local_value_slope(
     V_row: np.ndarray, soe: float, battery_settings: BatterySettings
 ) -> float:
@@ -1747,7 +1857,7 @@ def _local_value_slope(
     DP itself sees at that state (its local shadow price).
 
     Used by the hybrid tie detector (#450) to convert the DP's SOE_STEP_KWH
-    grid-snapping into a value-noise magnitude in currency units, which is
+    grid resolution into a value-noise magnitude in currency units, which is
     what a decision margin has to be compared against. Same index arithmetic
     as _interpolate_value, so the slope reported is exactly the one that
     interpolation uses at `soe`.
@@ -1805,20 +1915,15 @@ def _value_of_delivering_below(
     unit (per kWh of *SoE*) and, in the discharge-limited regime, answered even
     that inaccurately -- the latter being the actual #683 defect. The old rule
     `buy * eta >= dV/dSoE` was itself dimensionally sound; what it could not
-    survive was a bad reading of `dV/dSoE`. `SOE_STEP_KWH` equals
-    `POWER_STEP_KW * dt`, while converting SoE into delivery carries
-    `efficiency_discharge`. So V is a staircase whose riser is one whole delivery
-    step and which is flat once every `1/(1-eta)` cells: a one-cell backward
-    difference lands on a riser 19 times out of 20 and reports the *undiscounted*
-    price, and on the flat cell reports zero.
+    survive was a bad reading of `dV/dSoE`. At the time the backward pass looked
+    the next state up on the nearest grid point, which made V a staircase, and one
+    cell is too short a span to read a staircase's slope from.
 
-    Pricing the delivery instead removes the artifact rather than compensating for
-    it. Delivering `SOE_STEP_KWH` costs `SOE_STEP_KWH / eta` of SoE, which spans
-    1/eta cells -- just over one -- so the interpolant is read across exactly the
-    span the discharge consumes, and the staircase averages out by construction
-    instead of 19 times in 20.
+    V is now interpolated (`_interpolate_value_grid`), so that staircase is gone.
+    The span stays: delivering `SOE_STEP_KWH` costs `SOE_STEP_KWH / eta` of SoE, so
+    the interpolant is read across exactly what the discharge consumes.
 
-    That averaging does not hold in the bottom cell. For a grid index below `1/eta`,
+    That span is not available in the bottom cell. For a grid index below `1/eta`,
     `soe - SOE_STEP_KWH/eta` falls under `min_soe_kwh`, where `_interpolate_value`
     extrapolates on the `V[0]->V[1]` gradient (#336); the result then collapses
     algebraically to that one cell's slope divided by eta, with no averaging. This is
@@ -1939,6 +2044,7 @@ def _create_idle_schedule(
     battery_settings: BatterySettings,
     dt: float,
     currency: str,
+    max_charge_power_per_period: list[float] | None = None,
 ) -> OptimizationResult:
     """
     Create an all-IDLE schedule where battery passively charges from excess solar.
@@ -1973,7 +2079,14 @@ def _create_idle_schedule(
         next_soe = _state_transition(
             current_soe,
             0.0,
-            battery_settings,
+            _charge_limited_settings(
+                battery_settings,
+                (
+                    max_charge_power_per_period[t]
+                    if max_charge_power_per_period is not None
+                    else None
+                ),
+            ),
             dt=dt,
             solar_production=solar_production[t],
             home_consumption=home_consumption[t],
@@ -2421,7 +2534,7 @@ def optimize_battery_schedule(
     tie_margins: list[float] = []
     # Local marginal value of stored energy (dV/dSoE) at each period's chosen
     # next state -- the scale factor that turns the DP's SOE_STEP_KWH
-    # grid-snapping into a value error in currency, which is what the tie
+    # grid resolution into a value error in currency, which is what the tie
     # detector compares the margins against (#450).
     value_slopes: list[float] = []
     # Trajectory recorded alongside the inline accounting so the hybrid PWL
@@ -2439,7 +2552,7 @@ def optimize_battery_schedule(
         # Recompute the action directly at the true continuous SoE using the
         # already-known V[t+1, :] (linearly interpolated) as the continuation
         # value -- the same reward+max(V) logic as the backward pass, applied
-        # at the true state instead of one snapped to the nearest grid index.
+        # at the true state instead of at a grid state.
         (
             action,
             next_soe,
@@ -2517,10 +2630,9 @@ def optimize_battery_schedule(
         reward_objective_cost -= action_reward
 
     # Step 2b (#450): hybrid exact resolution of near-tied decisions. The grid
-    # DP snaps continuation-value lookups to SOE_STEP_KWH, which is noise on
-    # the order of the tie margins recorded above -- so where two actions are
-    # near-tied, the grid DP's pick can be an artifact of that snapping rather
-    # than economics. Those windows (and only those) are re-solved with the
+    # DP interpolates V between SOE_STEP_KWH grid points, an error that can reach
+    # the tie margins recorded above -- so where two actions are near-tied, the
+    # grid DP's pick can be an artifact of the grid rather than economics. Those windows (and only those) are re-solved with the
     # exact continuous-SOE PWL DP, pinned to the grid DP's own SOE at both
     # ends so everything outside the window is untouched.
     #
@@ -2798,11 +2910,19 @@ def optimize_battery_schedule(
                 next_soe=soe_trajectory[window.end + 1],
                 home_consumption=home_consumption[window.end],
                 solar_production=solar_production[window.end],
-                battery_settings=battery_settings,
+                battery_settings=_charge_limited_settings(
+                    battery_settings,
+                    (
+                        max_charge_power_per_period[window.end]
+                        if max_charge_power_per_period is not None
+                        else None
+                    ),
+                ),
                 dt=dt,
                 import_cap_kwh=(
                     import_cap_kwh[window.end] if import_cap_kwh is not None else None
                 ),
+                charge_step_kw=capabilities.charge_rate_step_kw(battery_settings),
             )
         hourly_results, reward_objective_cost = _replay_accounting_pass(
             horizon=horizon,
@@ -2821,6 +2941,17 @@ def optimize_battery_schedule(
             currency=currency,
             export_curtailment_active=export_curtailment_active,
             discharge_blocked=discharge_blocked_per_period,
+        )
+
+    if max_charge_power_per_period is not None:
+        _record_charge_commands(
+            hourly_results,
+            actions,
+            battery_settings,
+            dt,
+            max_charge_power_per_period,
+            import_cap_kwh,
+            capabilities.charge_rate_step_kw(battery_settings),
         )
 
     # Step 3: Calculate economic summary directly from PeriodData
@@ -2905,6 +3036,7 @@ def optimize_battery_schedule(
         battery_settings=battery_settings,
         dt=dt,
         currency=currency,
+        max_charge_power_per_period=max_charge_power_per_period,
     )
 
     # When export_curtailment_active, the DP's action selection optimized
@@ -2938,6 +3070,7 @@ def optimize_battery_schedule(
             battery_settings=battery_settings,
             dt=dt,
             currency=currency,
+            max_charge_power_per_period=max_charge_power_per_period,
         ).economic_summary.battery_solar_cost
 
     # Both sides must also be credited for energy left at the boundary, or the

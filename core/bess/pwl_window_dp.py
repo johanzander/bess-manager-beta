@@ -25,6 +25,7 @@ from core.bess.dp_battery_algorithm import (
     POWER_TOLERANCE_KW,
     BatterySettings,
     PeriodFlows,
+    _charge_limited_settings,
     _compute_reward_grid,
     _effective_ac_cap_kwh,
     _state_transition_grid,
@@ -235,6 +236,7 @@ def _pwl_candidate_values_block(
     max_soe = battery_settings.max_soe_kwh
     soe_col = X.reshape(-1, 1)
     ac_cap_kwh = _effective_ac_cap_kwh(battery_settings, dt)
+    charge_settings = _charge_limited_settings(battery_settings, period_max_charge)
     rate_step = capabilities.discharge_rate_step_kw(battery_settings)
 
     # Residual load-cover candidate (#466 follow-up): the replay's
@@ -258,24 +260,26 @@ def _pwl_candidate_values_block(
     next_soe = _state_transition_grid(
         soe_col,
         power_row,
-        battery_settings,
+        charge_settings,
         dt,
         solar_production=solar_production[t],
         home_consumption=home_consumption[t],
         ac_cap_kwh=ac_cap_kwh,
         import_cap_kwh=import_cap_kwh,
+        charge_step_kw=capabilities.charge_rate_step_kw(battery_settings),
     )
     reward, grid_imported, grid_exported = _compute_reward_grid(
         power_row,
         soe_col,
         next_soe,
         home_consumption=home_consumption[t],
-        battery_settings=battery_settings,
+        battery_settings=charge_settings,
         dt=dt,
         current_buy_price=buy_price[t],
         current_sell_price=sell_price[t],
         solar_production=solar_production[t],
         import_cap_kwh=import_cap_kwh,
+        charge_step_kw=capabilities.charge_rate_step_kw(battery_settings),
     )
 
     # STORE feasibility: the same rule replay's _charge_candidate applies
@@ -396,12 +400,13 @@ def _pwl_candidate_values_block(
                 soe_col,
                 soe_col,
                 home_consumption=home_consumption[t],
-                battery_settings=battery_settings,
+                battery_settings=charge_settings,
                 dt=dt,
                 current_buy_price=buy_price[t],
                 current_sell_price=sell_price[t],
                 solar_production=solar_production[t],
                 import_cap_kwh=import_cap_kwh,
+                charge_step_kw=capabilities.charge_rate_step_kw(battery_settings),
             )
         )
         value_bypass = reward_bypass + _pwl_eval_array(V_next, soe_col)
@@ -956,7 +961,7 @@ def run_pwl_window_backward_induction(
         X = _pwl_window_seed_points(
             t,
             xs_next,
-            battery_settings,
+            _charge_limited_settings(battery_settings, period_max_charge),
             dt,
             home_consumption,
             solar_production,
