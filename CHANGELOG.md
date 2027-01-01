@@ -4,24 +4,10 @@ All notable changes to BESS Battery Manager will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
-
-### Added
-
-- **Force mode: override the plan until you clear it** — hold the battery in Storing Solar, Powering Home, Selling to Grid, Charging from Grid or Standby from the Dashboard or over `/api/force-mode`. The optimizer keeps planning in the background, and a banner shows while the override is active. ([#879](https://github.com/johanzander/bess-manager/pull/879)) (thanks [@pookey](https://github.com/pookey))
-
-### Changed
-
-- **Pull-request reviews now share one local and CI skill** — local and bot reviews use the same checklist and verdict rules. ([#986](https://github.com/johanzander/bess-manager/issues/986))
+## [11.4.0b2] - 2027-01-01
 
 ### Fixed
 
-- **Battery no longer holds back on flat day rates** — the planner ignored part of the conversion loss, so with too little charge for the day it imported at full price to save energy for nothing. ([#985](https://github.com/johanzander/bess-manager/pull/985)) (thanks [@pookey](https://github.com/pookey))
-- **Temperature derating now limits the planned charge** — on cold days the plan still assumed full charge power, so it started charging too late and left the battery short. Grid charging is still requested at the same power as before, and the battery decides what it takes. ([#988](https://github.com/johanzander/bess-manager/pull/988)) (thanks [@pookey](https://github.com/pookey))
-- **Growatt SPH (GEN3) via SolaX Modbus: charge and discharge power now match the plan** — these inverters scale power commands by the inverter's rating, not the battery's limit. After upgrading, set the new "Inverter Rated Power" in Settings → Battery; BESS does not control the inverter until it is set. GEN4 (MIN/MOD/MID) is unaffected. ([#976](https://github.com/johanzander/bess-manager/issues/976))
-- **AI assistant button no longer goes missing after a slow first load** — if the first check fails (e.g. opening BESS in the companion app), BESS retries and the button appears. ([#979](https://github.com/johanzander/bess-manager/issues/979))
-- **Dashboard no longer gets slower the longer BESS runs** — outdated plans are cleared from memory, and dashboard widgets share one request. ([#981](https://github.com/johanzander/bess-manager/issues/981))
-- **Growatt VPP: the discharge inhibit now also works in solar-storage periods** — with an EV charging and too little sun, the battery holds instead of draining into the car. ([#868](https://github.com/johanzander/bess-manager/issues/868))
 - **Growatt VPP: solar surplus is stored while discharge is inhibited** — in solar-storage periods the battery charges with the sun the house and car do not use, updated every minute. ([#991](https://github.com/johanzander/bess-manager/issues/991))
 - **Growatt VPP and SolaX: "Current Mode" now shows what the inverter was told to do** — with the discharge inhibit active, the Inverter page still showed the planned mode. ([#868](https://github.com/johanzander/bess-manager/issues/868))
 
