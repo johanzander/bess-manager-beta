@@ -1,6 +1,6 @@
 name: "BESS Manager (Beta)"
 description: "Battery Energy Storage System optimization and management"
-version: "11.4.0b2"
+version: "11.4.0b3"
 slug: "bess_manager_beta"
 image: "ghcr.io/johanzander/bess-manager-beta-{arch}"
 init: false
@@ -9,8 +9,6 @@ arch:
   - amd64
 startup: application
 boot: auto
-ports:
-  8080/tcp: null
 ingress: true
 ingress_port: 8080
 panel_icon: mdi:battery-charging

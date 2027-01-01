@@ -4,6 +4,18 @@ All notable changes to BESS Battery Manager will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [11.4.0b3] - 2027-01-01
+
+### Changed
+
+- **Force mode: the Dashboard buttons are hidden until you turn them on** — use "Show force mode on the Dashboard" in Settings → System. Hiding them does not end an active force mode; the banner stays until you return to automatic. ([#1000](https://github.com/johanzander/bess-manager/issues/1000))
+- **BESS Manager now opens from the Home Assistant sidebar only** — the port 8080 setting is gone. Automations that call the API must send a Home Assistant access token, or they stop working; see the user guide. ([#999](https://github.com/johanzander/bess-manager/pull/999))
+- **The debug-log tool for Claude Code now connects through Home Assistant** — it uses `HA_URL` and `HA_TOKEN` from `.env` instead of port 8080. ([#997](https://github.com/johanzander/bess-manager/pull/997))
+
+### Fixed
+
+- **The error about an unfinished past day now says what is missing** — when BESS stopped partway through a day, it shows the time and how many quarters are predictions. ([#1002](https://github.com/johanzander/bess-manager/issues/1002))
+
 ## [11.4.0b2] - 2027-01-01
 
 ### Changed
