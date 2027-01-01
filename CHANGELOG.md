@@ -4,6 +4,17 @@ All notable changes to BESS Battery Manager will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [11.4.0b2] - 2027-01-01
+
+### Changed
+
+- **BESS Manager now opens from the Home Assistant sidebar only** — port 8080 is off by default. Scripts and automations that call the API need a Home Assistant username and password; see the user guide.
+
+### Fixed
+
+- **Growatt VPP: solar surplus is stored while discharge is inhibited** — in solar-storage periods the battery charges with the sun the house and car do not use, updated every minute. ([#991](https://github.com/johanzander/bess-manager/issues/991))
+- **Growatt VPP and SolaX: "Current Mode" now shows what the inverter was told to do** — with the discharge inhibit active, the Inverter page still showed the planned mode. ([#868](https://github.com/johanzander/bess-manager/issues/868))
+
 ## [11.4.0b1] - 2027-01-01
 
 ### Added
