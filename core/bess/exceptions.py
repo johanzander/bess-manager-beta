@@ -109,6 +109,10 @@ class PeakShavingSensorError(BESSException):
     """
 
 
+class ScheduleNotFollowedError(BESSException):
+    """The battery did not do what the inverter was commanded to do (#854)."""
+
+
 class ConsumptionOverlayError(BESSException):
     """The Planned Consumption Changes entity could not be read as blocks.
 

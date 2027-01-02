@@ -720,6 +720,19 @@ integration's services, `battery_control` for number/switch/select/time/button
 entities). It clears with the failure: on the next successful write to that
 target, or a user dismissal (#953).
 
+**Battery not following the schedule**: an accepted write does not mean the
+battery obeys. An inverter whose clock is an hour off runs its time slots an
+hour off, and no integration BESS supports for cloud Growatt exposes that clock
+(#854). So at each quarter boundary `_check_schedule_followed()` compares the
+last applied `PeriodTarget` with the quarter's measured flows, using the rules
+in `schedule_adherence.py`: a planned battery export or grid charge that did not
+happen, or one that happened unplanned. Two such quarters in a row raise a
+dashboard alert that says to check the clock. Quarters that prove nothing are
+skipped (small flows, no energy or room in the battery, discharge inhibit, fuse
+protection holding the charge back, fixed-rate platforms in `LOAD_SUPPORT`, demo
+mode, a failed write). The alert stays until dismissed, because a long slot on a
+wrong clock is still partly on time.
+
 **Severity model**: each component check is governed by two flags —
 `is_required` (is this component critical to the system, used to set the
 dashboard's `has_critical_errors` banner) and `required_methods` (which

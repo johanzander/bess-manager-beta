@@ -183,6 +183,20 @@ The logs show:
 
 **Tip**: Use the **Refresh** button to see the latest log entries. For historical logs, you can use the Home Assistant system log viewer.
 
+### "Battery is not following the schedule"
+
+**Symptoms**: This alert is on the dashboard. A planned export or grid charge did not happen, or one happened unplanned, for two quarters in a row
+**Causes**:
+
+- The inverter's clock is wrong, for example by an hour after a daylight saving change, so its time slots start at the wrong time
+- The inverter is offline
+- Something else controls the inverter, such as another app or a setting changed by hand
+
+**Solutions**:
+
+- Compare the inverter's clock with the real time (for Growatt, in the ShinePhone app) and correct it
+- Dismiss the alert when the cause is fixed. It comes back if the battery still does not follow the schedule
+
 ### "No optimization happening"
 
 **Symptoms**: Battery stays at same level, no strategic intents

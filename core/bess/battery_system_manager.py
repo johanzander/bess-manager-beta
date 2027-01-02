@@ -44,6 +44,7 @@ from .exceptions import (
     ManagedLoadsError,
     PeakShavingSensorError,
     PriceForecastError,
+    ScheduleNotFollowedError,
     SystemConfigurationError,
 )
 from .execution_model import PlatformCapabilities
@@ -99,6 +100,7 @@ from .power_monitor import HomePowerMonitor
 from .prediction_snapshot import PredictionSnapshotStore, _period_data_from_dict
 from .price_manager import HomeAssistantSource, PriceManager, PriceSource
 from .runtime_failure_tracker import RuntimeFailureTracker
+from .schedule_adherence import schedule_deviation
 from .schedule_store import ScheduleStore
 from .sensor_collector import SensorCollector
 from .settings import (
@@ -342,6 +344,9 @@ class BatterySystemManager:
         self._control_lock = threading.Lock()
         self._last_attempted: PeriodTarget | None = None
         self._last_applied: PeriodTarget | None = None
+        # Start of the latest period where the battery did not follow its
+        # command (_check_schedule_followed).
+        self._last_deviation_start: datetime | None = None
         self._pending_failure: PendingFailure | None = None
         # A missing plan is reported once per period, not once per minute.
         self._no_plan_reported_for: datetime | None = None
@@ -1154,6 +1159,8 @@ class BatterySystemManager:
 
             # Update energy data for completed period
             self._update_energy_data(current_period, is_first_run, prepare_next_day)
+            if not prepare_next_day and current_period > 0:
+                self._check_schedule_followed(current_period - 1)
 
             # Get current battery state
             current_soc = self._get_current_battery_soc()
@@ -2947,6 +2954,72 @@ class BatterySystemManager:
             self._record_power_down_session_outcomes()
 
         self._persist_today_view()
+
+    def _check_schedule_followed(self, period: int) -> None:
+        """Warn when the battery did not follow its command in a completed
+        period and the one before it (#854).
+
+        Judged against the last write that landed, and only when that write was
+        for this period: a failed write has its own banner. Two periods in a row,
+        because cloud-controlled inverters react, and their sensors update,
+        minutes late.
+
+        The warning stays until the user dismisses it. With a clock an hour off,
+        a long slot is still partly on time, so a period that looks right does
+        not show that the cause is gone.
+        """
+        target = self._last_applied
+        recorded = self.historical_store.get_period(period)
+        if (
+            target is None
+            or recorded is None
+            or self.controller.test_mode
+            or self._hardware_write_pending
+            or not _same_instant(
+                target.period_start, time_utils.period_index_to_timestamp(period)
+            )
+        ):
+            return
+
+        deviation = schedule_deviation(
+            target,
+            recorded.energy,
+            self.battery_settings,
+            self.platform_capabilities.discharge_rate_is_load_following,
+            charging_throttled=self._fuse_guard_throttles(target),
+        )
+        if deviation is None:
+            return
+
+        previous = self._last_deviation_start
+        self._last_deviation_start = target.period_start
+        if previous is None or target.period_start.astimezone(
+            UTC
+        ) - previous.astimezone(UTC) != timedelta(minutes=time_utils.INTERVAL_MINUTES):
+            logger.info("Period %s: %s", format_period(period), deviation)
+            return
+
+        error = ScheduleNotFollowedError(
+            f"Between {format_period(period - 1)} and {format_period(period + 1)}, "
+            f"{deviation}. Check that the inverter's clock shows the right time, "
+            "that it is online, and that nothing else controls it."
+        )
+        logger.error("Battery is not following the schedule: %s", error)
+        self._runtime_failure_tracker.record_failure_once(
+            category="SCHEDULE_MISMATCH",
+            operation="Battery is not following the schedule",
+            error=error,
+            context={"period": period},
+        )
+
+    def _fuse_guard_throttles(self, target: PeriodTarget) -> bool:
+        """Whether fuse protection holds the charge rate well below what the
+        period commanded. An unreadable rate counts as held back: it is no
+        evidence that the battery ignored a command."""
+        if self._power_monitor is None or not target.grid_charge:
+            return False
+        rate = self.controller.get_charging_power_rate()
+        return rate is None or rate < target.charge_rate / 2
 
     def _record_power_down_session_outcomes(self) -> None:
         """Log and persist the outcome of any Power Down session that has just ended.
