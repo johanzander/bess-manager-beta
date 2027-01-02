@@ -48,7 +48,8 @@ returns is the *next* invocation's job, not this one's.
 ## The transition table
 
 One row per PR fact. Read the state first (below), find the row that
-matches, do that and only that.
+matches, do that and only that. The `CONFLICTING` rows come first and apply to
+a ready, approved PR too.
 
 | PR fact | Step | Cost |
 |---|---|---|
@@ -56,11 +57,11 @@ matches, do that and only that.
 | CONFLICTING, semantic conflicts | abort → escalate | script |
 | draft, no review, checks green | `request-pr-review.sh` | script |
 | draft, review in flight | nothing | free |
-| draft, CHANGES_REQUESTED, < 3 rounds | collect findings, hand back to `/implement-issue <n>` | script |
-| draft, CHANGES_REQUESTED, ≥ 3 rounds | report the round count and stop — this cap escalation is a derived GitHub fact `backlog-rhythm.sh` already reports every tick from the review-round count alone; writing `Awaiting: maintainer` is a judgement call for whoever reads that report, not mechanical work this skill performs | free |
+| CHANGES_REQUESTED, < 3 rounds | collect findings, hand back to `/implement-issue <n>` | script |
+| CHANGES_REQUESTED, ≥ 3 rounds | report the round count and stop — this cap escalation is a derived GitHub fact `backlog-rhythm.sh` already reports every tick from the review-round count alone; writing `Awaiting: maintainer` is a judgement call for whoever reads that report, not mechanical work this skill performs | free |
 | draft, APPROVED, green | `gh pr ready` | script |
 | draft, APPROVED, checks red | fix; escalate on the second failure | model / script |
-| out of draft, no review | request review | script |
+| out of draft, no review, or approval predates a change to reviewed code | request review | script |
 | out of draft, APPROVED | report, stop | free |
 | merged | if it was the issue's **last** open PR, move the issue to `In Verification` | script |
 

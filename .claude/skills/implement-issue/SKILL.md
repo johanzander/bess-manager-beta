@@ -788,11 +788,20 @@ non-passing checks. Never inline `gh api` here: it is an ask rule and prompts
 every time, which stalls an unattended run.
 
 **Hard cap: 3 rounds.** On the third `CHANGES_REQUESTED`, stop reworking — a
-fourth round will not settle a design disagreement. The escalation itself is
-a derived GitHub fact, not something this skill or `advance-pr` writes:
-`backlog-rhythm.sh` already reports it as `escalated` every tick, computed
-from the review-round count alone. Hand over the findings verbatim; that
-report — and whoever acts on it — is what sets `Awaiting: maintainer`.
+fourth round will not settle a design disagreement. Hand over the findings
+verbatim; `backlog-rhythm.sh` reports the escalation from the round count.
+
+**Approved and ready is not the end: conflicts are yours until the PR is
+merged or closed.** Any other merge can put it in conflict, with no CI run to
+show it (#1008). Report it ready, then wait with `run_in_background`:
+
+```bash
+until gh pr view <n> --json state,mergeable -q '.state+" "+.mergeable' | grep -E 'MERGED|CLOSED|CONFLICTING'; do sleep 600; done
+```
+
+On `CONFLICTING`, invoke `advance-pr` again without asking (it escalates only
+a semantic conflict); once it is resolved and green, wait again. A Claude project thread cannot hold that wait or run `gh pr view`; the
+project's hourly check wakes it instead, and the same duty applies.
 
 ### 12. Hard constraints
 
@@ -916,9 +925,8 @@ does not happen; Step 4's prune is the cleanup that actually runs.
 - About to hand over an `APPROVED`, green PR still marked draft — invoke
   `advance-pr` from Step 11, which flips it with `gh pr ready`; the
   maintainer should only have to merge.
-- About to report `mergeable` from Step 10's check after Step 11's review
-  round. That reading is minutes old and other PRs merge in minutes — re-run
-  `gh pr view --json mergeable,mergeStateStatus` before flipping or reporting.
+- About to report `mergeable` from a reading taken before the Step 11 review,
+  or to treat a ready PR as finished before it is merged. Re-read it.
 - About to run `gh pr ready` before an approval, or `gh pr merge` at all.
 - About to implement a review finding because the bot said so, without
   checking it against the Step 2 diagnosis and the Step 3 scope assessment.
