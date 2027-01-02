@@ -4,21 +4,16 @@ All notable changes to BESS Battery Manager will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [11.4.0b4] - 2027-01-02
 
 ### Added
 
 - **Plan for tomorrow before its prices are published** — setup finds a spotforecast.eu or EpexPredictor sensor and uses its forecast until the real prices arrive. ([#927](https://github.com/johanzander/bess-manager/issues/927))
 - **Warning when the battery doesn't follow the schedule** — the dashboard says so after two quarters in a row, for example when the inverter's clock is wrong. ([#854](https://github.com/johanzander/bess-manager/issues/854))
-- **Force mode: override the plan until you clear it** — hold the battery in Storing Solar, Powering Home, Selling to Grid, Charging from Grid or Standby from the Dashboard or over `/api/force-mode`. The optimizer keeps planning in the background, and a banner shows while the override is active. The Dashboard buttons are hidden until you turn them on in Settings → System. ([#879](https://github.com/johanzander/bess-manager/pull/879), [#1000](https://github.com/johanzander/bess-manager/issues/1000)) (thanks [@pookey](https://github.com/pookey))
-
 - **Ask BESS for the best time to run a load** — `/api/best-start` returns the start that adds least to your cost, given prices, solar and battery. ([#978](https://github.com/johanzander/bess-manager/issues/978)) (thanks [@Frank-Leysen](https://github.com/Frank-Leysen))
 
 ### Changed
 
-- **Pull-request reviews now share one local and CI skill** — local and bot reviews use the same checklist and verdict rules. ([#986](https://github.com/johanzander/bess-manager/issues/986))
-- **BESS Manager now opens from the Home Assistant sidebar only** — the port 8080 setting is gone. Automations that call the API must send a Home Assistant access token, or they stop working; see the user guide. ([#994](https://github.com/johanzander/bess-manager/pull/994))
-- **The debug-log tool for Claude Code now connects through Home Assistant** — it uses `HA_URL` and `HA_TOKEN` from `.env` instead of port 8080. ([#997](https://github.com/johanzander/bess-manager/pull/997))
 - **Approved pull requests no longer sit in conflict unnoticed** — the `implement-issue` skill keeps checking for merge conflicts, and resolves them, until the pull request is merged. ([#1016](https://github.com/johanzander/bess-manager/pull/1016))
 - **Pull-request checks finish sooner** — the setup wizard tests run in parallel, and the Docker build check reuses its downloads. ([#1004](https://github.com/johanzander/bess-manager/pull/1004))
 
@@ -26,17 +21,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 
 - **Octopus: cheap slots added at the last minute are used from the start** — prices are read again just before each 15-minute plan, so a slot announced minutes ahead is no longer missed. ([#990](https://github.com/johanzander/bess-manager/pull/990)) (thanks [@pookey](https://github.com/pookey))
 - **Saving price settings no longer distorts recorded energy** — the replan it triggers counted part of the current quarter in the one before it. ([#990](https://github.com/johanzander/bess-manager/pull/990)) (thanks [@pookey](https://github.com/pookey))
-- **Battery no longer holds back on flat day rates** — the planner ignored part of the conversion loss, so with too little charge for the day it imported at full price to save energy for nothing. ([#985](https://github.com/johanzander/bess-manager/pull/985)) (thanks [@pookey](https://github.com/pookey))
-- **Temperature derating now limits the planned charge** — on cold days the plan still assumed full charge power, so it started charging too late and left the battery short. Grid charging is still requested at the same power as before, and the battery decides what it takes. ([#988](https://github.com/johanzander/bess-manager/pull/988)) (thanks [@pookey](https://github.com/pookey))
-- **Growatt SPH (GEN3) via SolaX Modbus: charge and discharge power now match the plan** — these inverters scale power commands by the inverter's rating, not the battery's limit. After upgrading, set the new "Inverter Rated Power" in Settings → Battery; BESS does not control the inverter until it is set. GEN4 (MIN/MOD/MID) is unaffected. ([#976](https://github.com/johanzander/bess-manager/issues/976))
-- **AI assistant button no longer goes missing after a slow first load** — if the first check fails (e.g. opening BESS in the companion app), BESS retries and the button appears. ([#979](https://github.com/johanzander/bess-manager/issues/979))
-- **Dashboard no longer gets slower the longer BESS runs** — outdated plans are cleared from memory, and dashboard widgets share one request. ([#981](https://github.com/johanzander/bess-manager/issues/981))
-- **Growatt VPP: the discharge inhibit now also works in solar-storage periods** — with an EV charging and too little sun, the battery holds instead of draining into the car. ([#868](https://github.com/johanzander/bess-manager/issues/868))
-- **Growatt VPP: solar surplus is stored while discharge is inhibited** — in solar-storage periods the battery charges with the sun the house and car do not use, updated every minute. ([#991](https://github.com/johanzander/bess-manager/issues/991))
-- **Growatt VPP and SolaX: "Current Mode" now shows what the inverter was told to do** — with the discharge inhibit active, the Inverter page still showed the planned mode. ([#868](https://github.com/johanzander/bess-manager/issues/868))
 - **Fuse protection can be turned on without a charging power rate entity where BESS does not use it** — this blocked clean Growatt VPP installs, and Growatt SPH, SolaX and Solis. Protection there is planning-only. ([#1011](https://github.com/johanzander/bess-manager/issues/1011)) (thanks [@ehrw](https://github.com/ehrw))
 - **Battery efficiency is now entered as a percentage** — the fields said "%" but expected 0.97, so typing 97 broke the plan. Wrong values already saved are corrected at startup. ([#1010](https://github.com/johanzander/bess-manager/issues/1010)) (thanks [@ehrw](https://github.com/ehrw))
-- **The error about an unfinished past day now says what is missing** — when BESS stopped partway through a day, it shows the time and how many quarters are predictions. ([#1002](https://github.com/johanzander/bess-manager/issues/1002))
 
 ## [11.3.0] - 2026-12-14
 
