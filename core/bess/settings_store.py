@@ -227,6 +227,9 @@ class SettingsStore:
     def __init__(self) -> None:
         self.data: dict = {}
         self._use_direct_write: bool = False  # set after first EBUSY
+        # Stored values load() could not use and replaced with a default, as
+        # messages for the user. Reported on the dashboard by BESSController.
+        self.replaced_values: list[str] = []
 
     # ------------------------------------------------------------------
     # Public API
@@ -599,6 +602,7 @@ class SettingsStore:
                     "power_down_events_entity": "",
                 },
                 "entsoe": {"entity": ""},
+                "price_forecast": {"entity": ""},
             },
             "growatt": {"device_id": ""},
             "inverter": {
@@ -643,6 +647,7 @@ class SettingsStore:
             POWER_DOWN_EXPORT_MINUTES,
             SPOT_MULTIPLIER,
             USE_ACTUAL_PRICE,
+            is_usable_battery_efficiency,
         )
 
         changed = False
@@ -702,6 +707,36 @@ class SettingsStore:
                     battery[key] = default
                     logger.info("Schema migration: added battery.%s = %s", key, default)
                     changed = True
+
+            # The Battery form labelled these "%" but stored the number as
+            # typed, so 97 was saved for 97 %. BatterySettings.update() rejects
+            # that now, which would stop BESS from starting (#1010).
+            for key, default in (
+                ("efficiency_charge", BATTERY_EFFICIENCY_CHARGE),
+                ("efficiency_discharge", BATTERY_EFFICIENCY_DISCHARGE),
+            ):
+                stored = battery[key]
+                is_number = isinstance(stored, int | float)
+                if is_number and is_usable_battery_efficiency(stored):
+                    continue
+                if is_number and is_usable_battery_efficiency(stored / 100):
+                    battery[key] = stored / 100
+                    logger.warning(
+                        "Schema migration: battery.%s was saved as a percentage, %s → %s",
+                        key,
+                        stored,
+                        battery[key],
+                    )
+                else:
+                    battery[key] = default
+                    message = (
+                        f"The saved battery {key} ({stored}) is not a usable "
+                        f"efficiency and was replaced with the default, "
+                        f"{default:.0%}. Check it in Settings → Battery."
+                    )
+                    self.replaced_values.append(message)
+                    logger.error("Schema migration: %s", message)
+                changed = True
 
             if changed:
                 self.data["battery"] = battery
@@ -774,6 +809,13 @@ class SettingsStore:
                 if ep.get("provider") == "nordpool":
                     ep["provider"] = "nordpool_hacs"
                 self.data["energy_provider"] = ep
+                changed = True
+
+            # Added with the price forecast (#927); BatterySystemManager reads it
+            # strictly. An empty entity means no forecast.
+            if "price_forecast" not in ep:
+                ep["price_forecast"] = {"entity": ""}
+                logger.info("Schema migration: added energy_provider.price_forecast")
                 changed = True
 
             # Added with the Octoplus free-import overlay; BatterySystemManager

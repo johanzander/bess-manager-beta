@@ -4,6 +4,26 @@ All notable changes to BESS Battery Manager will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [11.4.0b4] - 2027-01-02
+
+### Added
+
+- **Plan for tomorrow before its prices are published** — setup finds a spotforecast.eu or EpexPredictor sensor and uses its forecast until the real prices arrive. ([#927](https://github.com/johanzander/bess-manager/issues/927))
+- **Warning when the battery doesn't follow the schedule** — the dashboard says so after two quarters in a row, for example when the inverter's clock is wrong. ([#854](https://github.com/johanzander/bess-manager/issues/854))
+- **Ask BESS for the best time to run a load** — `/api/best-start` returns the start that adds least to your cost, given prices, solar and battery. ([#978](https://github.com/johanzander/bess-manager/issues/978)) (thanks [@Frank-Leysen](https://github.com/Frank-Leysen))
+
+### Changed
+
+- **Approved pull requests no longer sit in conflict unnoticed** — the `implement-issue` skill keeps checking for merge conflicts, and resolves them, until the pull request is merged. ([#1016](https://github.com/johanzander/bess-manager/pull/1016))
+- **Pull-request checks finish sooner** — the setup wizard tests run in parallel, and the Docker build check reuses its downloads. ([#1004](https://github.com/johanzander/bess-manager/pull/1004))
+
+### Fixed
+
+- **Octopus: cheap slots added at the last minute are used from the start** — prices are read again just before each 15-minute plan, so a slot announced minutes ahead is no longer missed. ([#990](https://github.com/johanzander/bess-manager/pull/990)) (thanks [@pookey](https://github.com/pookey))
+- **Saving price settings no longer distorts recorded energy** — the replan it triggers counted part of the current quarter in the one before it. ([#990](https://github.com/johanzander/bess-manager/pull/990)) (thanks [@pookey](https://github.com/pookey))
+- **Fuse protection can be turned on without a charging power rate entity where BESS does not use it** — this blocked clean Growatt VPP installs, and Growatt SPH, SolaX and Solis. Protection there is planning-only. ([#1011](https://github.com/johanzander/bess-manager/issues/1011)) (thanks [@ehrw](https://github.com/ehrw))
+- **Battery efficiency is now entered as a percentage** — the fields said "%" but expected 0.97, so typing 97 broke the plan. Wrong values already saved are corrected at startup. ([#1010](https://github.com/johanzander/bess-manager/issues/1010)) (thanks [@ehrw](https://github.com/ehrw))
+
 ## [11.4.0b3] - 2027-01-01
 
 ### Changed

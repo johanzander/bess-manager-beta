@@ -43,6 +43,8 @@ from .exceptions import (
     HistoricalDataUnavailableError,
     ManagedLoadsError,
     PeakShavingSensorError,
+    PriceForecastError,
+    ScheduleNotFollowedError,
     SystemConfigurationError,
 )
 from .execution_model import PlatformCapabilities
@@ -98,6 +100,7 @@ from .power_monitor import HomePowerMonitor
 from .prediction_snapshot import PredictionSnapshotStore, _period_data_from_dict
 from .price_manager import HomeAssistantSource, PriceManager, PriceSource
 from .runtime_failure_tracker import RuntimeFailureTracker
+from .schedule_adherence import schedule_deviation
 from .schedule_store import ScheduleStore
 from .sensor_collector import SensorCollector
 from .settings import (
@@ -129,6 +132,9 @@ from .time_utils import (
 from .weather import fetch_temperature_forecast
 
 logger = logging.getLogger(__name__)
+
+# Two quarter-hourly runs: one missed cycle is tolerated, a stuck planner is not.
+OPTIMIZER_RUN_MAX_AGE = timedelta(minutes=30)
 
 # _backfill_power_down_octopoints: Octopoints settle over days, not minutes,
 # and every check reads one HA entity state, so a per-hour cadence is ample
@@ -310,6 +316,7 @@ class BatterySystemManager:
             free_import_price=self._configured_free_import_price(),
             free_import_window_source=self._fetch_free_import_windows,
             power_down_window_source=self._fetch_power_down_windows,
+            price_forecast_source=self._fetch_price_forecast,
         )
         self._free_import_cap_warned: set[CalendarWindow] = set()
 
@@ -337,6 +344,9 @@ class BatterySystemManager:
         self._control_lock = threading.Lock()
         self._last_attempted: PeriodTarget | None = None
         self._last_applied: PeriodTarget | None = None
+        # Start of the latest period where the battery did not follow its
+        # command (_check_schedule_followed).
+        self._last_deviation_start: datetime | None = None
         self._pending_failure: PendingFailure | None = None
         # A missing plan is reported once per period, not once per minute.
         self._no_plan_reported_for: datetime | None = None
@@ -352,6 +362,12 @@ class BatterySystemManager:
         # run them on different threads, and a cycle that read a force mode
         # before it was cleared must not write its schedule after the replan's.
         self._schedule_update_lock = threading.Lock()
+
+        # When the last optimization ran, where its horizon starts and what it
+        # was given -- what a best-start question (#978) is answered from.
+        self._last_optimizer_run: tuple[datetime, datetime, dict[str, Any]] | None = (
+            None
+        )
 
         # Consumption forecast cache. Only used for the 'load_power_7d_avg'
         # and 'ha_statistics' strategies, whose value is a window of full
@@ -517,6 +533,22 @@ class BatterySystemManager:
         """
         return self._supports_charge_rate_control
 
+    @classmethod
+    def realtime_fuse_guard_supported_for(cls, inverter: dict) -> bool:
+        """`realtime_fuse_guard_supported` for an ``inverter`` settings section
+        that is not running yet (setup wizard, a settings save being
+        validated). Reads the same controller capability.
+        """
+        platform = inverter.get("platform")
+        if not platform:
+            return False
+        controller = cls._build_inverter_controller(
+            platform,
+            cls._resolve_control_mode({"inverter": inverter}, platform),
+            BatterySettings(),
+        )
+        return controller.supports_charge_rate_control
+
     def _sync_power_monitor(self) -> None:
         """Make the monitor exist exactly when fuse protection is enabled and
         `realtime_fuse_guard_supported` holds.
@@ -588,25 +620,30 @@ class BatterySystemManager:
         """
         if not self.inverter_platform:
             return None
+        return self._build_inverter_controller(
+            self.inverter_platform, self.control_mode, self.battery_settings
+        )
 
-        if self.inverter_platform == "growatt_server_sph":
-            return GrowattSphController(battery_settings=self.battery_settings)
-        if self.inverter_platform == "solax_modbus_native":
-            return SolaxController(battery_settings=self.battery_settings)
-        if self.inverter_platform == "solis_modbus":
-            return SolisModbusController(battery_settings=self.battery_settings)
-        if self.inverter_platform == "huawei_solar_luna2000":
-            return HuaweiController(battery_settings=self.battery_settings)
-        if self.inverter_platform == "solax_modbus_growatt_sph":
-            return SolaxModbusGrowattSphController(
-                battery_settings=self.battery_settings
-            )
-        if self.inverter_platform == "solax_modbus_growatt_min":
+    @staticmethod
+    def _build_inverter_controller(
+        platform: str, control_mode: str, battery_settings: BatterySettings
+    ) -> InverterController:
+        """Build the controller that runs ``platform`` in ``control_mode``."""
+        if platform == "growatt_server_sph":
+            return GrowattSphController(battery_settings=battery_settings)
+        if platform == "solax_modbus_native":
+            return SolaxController(battery_settings=battery_settings)
+        if platform == "solis_modbus":
+            return SolisModbusController(battery_settings=battery_settings)
+        if platform == "huawei_solar_luna2000":
+            return HuaweiController(battery_settings=battery_settings)
+        if platform == "solax_modbus_growatt_sph":
+            return SolaxModbusGrowattSphController(battery_settings=battery_settings)
+        if platform == "solax_modbus_growatt_min":
             return SolaxModbusGrowattController(
-                battery_settings=self.battery_settings,
-                control_mode=self.control_mode,
+                battery_settings=battery_settings, control_mode=control_mode
             )
-        return GrowattMinController(battery_settings=self.battery_settings)
+        return GrowattMinController(battery_settings=battery_settings)
 
     def switch_inverter_platform(self, platform: str) -> None:
         """Switch the inverter controller to a different platform at runtime.
@@ -785,6 +822,24 @@ class BatterySystemManager:
             )
         return self._controller.get_calendar_windows(calendar_entity, start, end)
 
+    def _fetch_price_forecast(self) -> dict[str, Any] | None:
+        """Read the price forecast sensor for PriceManager's refresh.
+
+        None when no sensor is configured, which is the default.
+        """
+        entity = self._energy_provider_config["price_forecast"]["entity"]
+        if not entity:
+            return None
+        if self._controller is None:
+            raise SystemConfigurationError(
+                message="Cannot read the price forecast without a Home Assistant controller"
+            )
+        state = self._controller.get_entity_state_raw(entity)
+        if state is None:
+            raise PriceForecastError(f"{entity} was not found in Home Assistant")
+        attributes: dict[str, Any] = state["attributes"]
+        return attributes
+
     def _create_price_source(self, controller) -> PriceSource:
         """Create the appropriate price source based on energy_provider config.
 
@@ -948,6 +1003,18 @@ class BatterySystemManager:
         return self._inverter_controller.SUPPORTED_FORCE_MODES
 
     @property
+    def recent_optimizer_run(self) -> tuple[datetime, dict[str, Any]] | None:
+        """Horizon start and inputs of the last optimization, or None when it is
+        too old to describe the battery and prices as they are now."""
+        last_run = self._last_optimizer_run
+        if last_run is None:
+            return None
+        ran_at, horizon_start, optimizer_inputs = last_run
+        if time_utils.now() - ran_at > OPTIMIZER_RUN_MAX_AGE:
+            return None
+        return horizon_start, optimizer_inputs
+
+    @property
     def schedule_write_pending(self) -> bool:
         """Whether the last TOU / period-list write failed and waits for the
         next cycle -- the inverter still holds the schedule before it."""
@@ -1092,6 +1159,8 @@ class BatterySystemManager:
 
             # Update energy data for completed period
             self._update_energy_data(current_period, is_first_run, prepare_next_day)
+            if not prepare_next_day and current_period > 0:
+                self._check_schedule_followed(current_period - 1)
 
             # Get current battery state
             current_soc = self._get_current_battery_soc()
@@ -2756,7 +2825,12 @@ class BatterySystemManager:
             f"Period: {period} ({format_period(period)}), is_first_run: {is_first_run}, prepare_next_day: {prepare_next_day}"
         )
 
-        if not is_first_run and period > 0 and not prepare_next_day:
+        if (
+            not is_first_run
+            and period > 0
+            and not prepare_next_day
+            and not self.sensor_collector.holds_opening_readings(period)
+        ):
             prev_period = period - 1
             logger.info(
                 f"Collecting data for previous period: {prev_period} ({format_period(prev_period)})"
@@ -2880,6 +2954,72 @@ class BatterySystemManager:
             self._record_power_down_session_outcomes()
 
         self._persist_today_view()
+
+    def _check_schedule_followed(self, period: int) -> None:
+        """Warn when the battery did not follow its command in a completed
+        period and the one before it (#854).
+
+        Judged against the last write that landed, and only when that write was
+        for this period: a failed write has its own banner. Two periods in a row,
+        because cloud-controlled inverters react, and their sensors update,
+        minutes late.
+
+        The warning stays until the user dismisses it. With a clock an hour off,
+        a long slot is still partly on time, so a period that looks right does
+        not show that the cause is gone.
+        """
+        target = self._last_applied
+        recorded = self.historical_store.get_period(period)
+        if (
+            target is None
+            or recorded is None
+            or self.controller.test_mode
+            or self._hardware_write_pending
+            or not _same_instant(
+                target.period_start, time_utils.period_index_to_timestamp(period)
+            )
+        ):
+            return
+
+        deviation = schedule_deviation(
+            target,
+            recorded.energy,
+            self.battery_settings,
+            self.platform_capabilities.discharge_rate_is_load_following,
+            charging_throttled=self._fuse_guard_throttles(target),
+        )
+        if deviation is None:
+            return
+
+        previous = self._last_deviation_start
+        self._last_deviation_start = target.period_start
+        if previous is None or target.period_start.astimezone(
+            UTC
+        ) - previous.astimezone(UTC) != timedelta(minutes=time_utils.INTERVAL_MINUTES):
+            logger.info("Period %s: %s", format_period(period), deviation)
+            return
+
+        error = ScheduleNotFollowedError(
+            f"Between {format_period(period - 1)} and {format_period(period + 1)}, "
+            f"{deviation}. Check that the inverter's clock shows the right time, "
+            "that it is online, and that nothing else controls it."
+        )
+        logger.error("Battery is not following the schedule: %s", error)
+        self._runtime_failure_tracker.record_failure_once(
+            category="SCHEDULE_MISMATCH",
+            operation="Battery is not following the schedule",
+            error=error,
+            context={"period": period},
+        )
+
+    def _fuse_guard_throttles(self, target: PeriodTarget) -> bool:
+        """Whether fuse protection holds the charge rate well below what the
+        period commanded. An unreadable rate counts as held back: it is no
+        evidence that the battery ignored a command."""
+        if self._power_monitor is None or not target.grid_charge:
+            return False
+        rate = self.controller.get_charging_power_rate()
+        return rate is None or rate < target.charge_rate / 2
 
     def _record_power_down_session_outcomes(self) -> None:
         """Log and persist the outcome of any Power Down session that has just ended.
@@ -3747,37 +3887,56 @@ class BatterySystemManager:
             )
 
             # Run DP optimization with strategic intent capture - returns OptimizationResult directly
-            result = optimize_battery_schedule(
-                buy_price=buy_prices,
-                sell_price=sell_prices,
-                home_consumption=remaining_consumption,
-                solar_production=remaining_solar,
-                initial_soe=current_soe,
-                battery_settings=self.battery_settings,
-                initial_cost_basis=initial_cost_basis,
-                period_duration_hours=0.25,  # Always quarterly after normalization in _get_price_data
-                terminal_curve=terminal_curve,
-                currency=self.home_settings.currency,
-                max_charge_power_per_period=max_charge_power_per_period,
-                capabilities=self.platform_capabilities,
-                export_curtailment_active=self.export_curtailment_active,
-                home_settings=self.home_settings,
-                peak_shaving_import_cap_per_period=peak_shaving_import_cap_per_period,
-                min_grid_export_kwh_per_period=min_grid_export_kwh_per_period,
-                session_import_cap_kwh_per_period=session_import_cap_kwh_per_period,
-                discharge_blocked_per_period=discharge_blocked_per_period,
-            )
+            optimizer_inputs: dict[str, Any] = {
+                "buy_price": buy_prices,
+                "sell_price": sell_prices,
+                "home_consumption": remaining_consumption,
+                "solar_production": remaining_solar,
+                "initial_soe": current_soe,
+                "battery_settings": self.battery_settings,
+                "initial_cost_basis": initial_cost_basis,
+                "period_duration_hours": 0.25,  # Always quarterly after normalization in _get_price_data
+                "terminal_curve": terminal_curve,
+                "currency": self.home_settings.currency,
+                "max_charge_power_per_period": max_charge_power_per_period,
+                "capabilities": self.platform_capabilities,
+                "export_curtailment_active": self.export_curtailment_active,
+                "home_settings": self.home_settings,
+                "peak_shaving_import_cap_per_period": peak_shaving_import_cap_per_period,
+                "min_grid_export_kwh_per_period": min_grid_export_kwh_per_period,
+                "session_import_cap_kwh_per_period": session_import_cap_kwh_per_period,
+                "discharge_blocked_per_period": discharge_blocked_per_period,
+            }
+            result = optimize_battery_schedule(**optimizer_inputs)
 
             # Add timestamps to period data (algorithm is time-agnostic, operates on relative indices)
             self._add_timestamps_to_period_data(
                 result, optimization_period, next_day=prepare_next_day
             )
+            for period_data, entry in zip(
+                result.period_data, remaining_entries, strict=False
+            ):
+                period_data.is_forecast_price = entry["isForecast"]
 
             # Store full day data in result for UI
             result.input_data["full_home_consumption"] = optimization_data[
                 "full_consumption"
             ]
             result.input_data["full_solar_production"] = optimization_data["full_solar"]
+
+            horizon_start = time_utils.period_index_to_timestamp(
+                today_period_count if prepare_next_day else optimization_period
+            )
+            # Only the settings are copied: they alone are updated in place.
+            self._last_optimizer_run = (
+                time_utils.now(),
+                horizon_start,
+                {
+                    **optimizer_inputs,
+                    "battery_settings": copy.deepcopy(self.battery_settings),
+                    "home_settings": copy.deepcopy(self.home_settings),
+                },
+            )
 
             return result
 
@@ -5266,6 +5425,13 @@ class BatterySystemManager:
         scheduler thread (#709).
         """
         self._price_manager.refresh_cache()
+
+    def refresh_short_notice_prices(self) -> None:
+        """Refresh prices again just before a quarterly run, if the price source
+        can change them that late. A late read that fails leaves the regular
+        refresh's prices in the cache."""
+        if self._price_manager.price_source.prices_change_at_short_notice:
+            self.refresh_prices()
 
     def analyze_performance(
         self, anchor: date | None, period: PeriodKind

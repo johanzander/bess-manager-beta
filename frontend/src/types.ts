@@ -43,6 +43,7 @@ export interface HourlyData {
   observedIntent?: string;     // what actually happened (set for past periods only)
   curtailed?: boolean;         // planned PV curtailment, distinct from a profitable SOLAR_EXPORT
   isFreeImport?: boolean;      // inside an Octoplus free-import window (Power Up / Happy Hour) — buyPrice is already the overlaid free price
+  isForecastPrice?: boolean;   // prices come from the forecast sensor because the market has not published them yet (tomorrow only)
   shadowPrice?: FormattedValue | null; // plan's marginal value of stored energy per kWh delivered; null for elapsed periods and at the reserve floor
 
   // All user-facing data via FormattedValue - canonical naming
@@ -124,9 +125,9 @@ export interface BatterySettings {
   chargingPowerRate: number;    // % of max power to use
   dischargingPowerRate: number; // % of max power to use for discharge
   
-  // Efficiency settings (%)
-  efficiencyCharge: number;     // % charging efficiency
-  efficiencyDischarge: number;  // % discharge efficiency
+  // Efficiency settings (fraction 0-1)
+  efficiencyCharge: number;     // charging efficiency
+  efficiencyDischarge: number;  // discharge efficiency
 
   // Inverter AC output cap (solar clipping avoidance); 0 disables
   inverterMaxAcPowerKw: number;     // kW total AC output cap

@@ -26,6 +26,10 @@ class PriceDataUnavailableError(BESSException):
         self.date = date
 
 
+class PriceForecastError(BESSException):
+    """Raised when a price forecast sensor cannot stand in for tomorrow's prices."""
+
+
 class SystemConfigurationError(BESSException):
     """Raised when there are configuration or system setup issues."""
 
@@ -103,6 +107,10 @@ class PeakShavingSensorError(BESSException):
     Raised rather than falling back to the fixed cap: planning against the
     wrong peak can set a new monthly peak that is billed for a year.
     """
+
+
+class ScheduleNotFollowedError(BESSException):
+    """The battery did not do what the inverter was commanded to do (#854)."""
 
 
 class ConsumptionOverlayError(BESSException):

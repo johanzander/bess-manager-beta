@@ -216,7 +216,18 @@ class BESSController:
             self._apply_settings(merged)
             self._restore_force_mode()
 
+        self._report_replaced_settings()
+
         logger.info("BESS Controller initialized with early settings loading")
+
+    def _report_replaced_settings(self) -> None:
+        """Show on the dashboard which stored settings were unusable and replaced."""
+        for message in self.settings_store.replaced_values:
+            self.ha_controller.failure_tracker.record_failure(
+                category="settings",
+                operation="Load saved settings",
+                error=ValueError(message),
+            )
 
     def _restore_force_mode(self) -> None:
         """Re-apply the persisted force-mode override before the first optimization run."""
@@ -455,6 +466,16 @@ class BESSController:
             self.system.refresh_prices,
             CronTrigger(minute="5,20,35,50"),
             id="refresh_prices",
+            misfire_grace_time=30,
+        )
+
+        # Second price read, 30 seconds before the quarterly run, for sources
+        # that can change a price minutes before it applies. Like the refresh
+        # above it only fills the cache, so a slow read cannot delay the run.
+        self.scheduler.add_job(
+            self.system.refresh_short_notice_prices,
+            CronTrigger(minute="14,29,44,59", second=30),
+            id="refresh_short_notice_prices",
             misfire_grace_time=30,
         )
 

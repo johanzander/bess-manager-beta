@@ -207,6 +207,7 @@ These resolve to platform-specific entities via the sensor config (e.g. `grid_ch
 - Calculate retail buy/sell prices with markup, VAT, additional costs
 - Support multiple price areas (Nordpool SE1-SE4, Octopus Agile UK)
 - Provide price forecasts for optimization
+- Stand in for tomorrow's prices with a forecast sensor until they are published (#927, `price_forecast.py`). Each refresh fits a straight line between the sensor and today's published spot price, which recovers the spot price whatever currency, VAT or surcharge the sensor uses, and rejects a sensor for another price area. The forecast has its own cache slot, so it never becomes today's price at midnight.
 
 **Price Calculation**:
 
@@ -234,7 +235,8 @@ sell_price = spot_price * export_rate - tax_reduction
 The scheduler runs `update_battery_schedule()` at every period boundary
 (`:00`, `:15`, `:30`, `:45`); electricity prices are refreshed separately at
 `:05`, `:20`, `:35` and `:50`, so each cycle reads a cache filled minutes
-earlier.
+earlier. A price source can declare `prices_change_at_short_notice` (Octopus
+does); its prices are read once more 30 seconds before each boundary.
 
 ```text
 
@@ -421,7 +423,7 @@ influxdb:
 
 All other settings are stored in this file and managed via the settings API. Top-level sections:
 
-- **`battery`**: `total_capacity`, `min_soc`, `max_soc`, `max_charge_power_kw`, `max_discharge_power_kw`, `cycle_cost_per_kwh`, `charging_power_rate`, `efficiency_charge`, `efficiency_discharge`
+- **`battery`**: `total_capacity`, `min_soc`, `max_soc`, `max_charge_power_kw`, `max_discharge_power_kw`, `cycle_cost_per_kwh`, `charging_power_rate`, `efficiency_charge`, `efficiency_discharge` (fractions, 0.5–1; the Settings form shows percent)
 - **`electricity_price`**: `area`, `markup_rate`, `vat_multiplier`, `additional_costs`, `tax_reduction`, `spot_multiplier`, `export_spot_multiplier`, `grid_tariff_hourly`, `grid_tariff_summer_hourly` (24 hourly fees each; empty = off), `use_actual_price`
 - **`home`**: `max_fuse_current`, `voltage`, `safety_margin`, `phase_count`, `default_hourly`, `currency`, `consumption_strategy`, `power_monitoring_enabled`
 - **`growatt`**: Inverter device ID and integration settings
@@ -496,13 +498,13 @@ BSM exposes this as `realtime_fuse_guard_supported` (#901), the one declaration 
 
 The frontend disables UI features based on **sensor presence**, which correlates with platform capabilities: if the platform lacks charge rate control, the corresponding sensor entity won't exist after discovery. This avoids needing a dedicated capabilities API endpoint — the sensor config already carries the signal.
 
-- Fuse protection toggle: disabled when `battery_charging_power_rate` sensor is not configured
+- Fuse protection toggle: disabled when the phase-current sensors are not configured, or when `battery_charging_power_rate` is not configured and the real-time guard would use it (see below)
 - load_power_7d_avg consumption strategy: disabled when `local_load_power` sensor is not configured
 - HA Statistics strategy: disabled when `lifetime_load_consumption` sensor is not configured
 
 Sensor-based gating is the right default. A dedicated capabilities API should only be introduced when the frontend needs to gate on something that doesn't map to sensor presence.
 
-Growatt VPP mode is such a case. The `battery_charging_power_rate` entity exists there (it is the TOU-mode register), but the controller never throttles it. The Fuse Protection card therefore reads `realtimeFuseGuardSupported` from `GET /api/settings` and shows a "planning-only protection" note when it is false (#901). The toggle stays enabled, because the DP's import cap still applies.
+The real-time fuse guard is such a case. On Growatt VPP, `battery_charging_power_rate` is the TOU-mode register: it may or may not be mapped, and the controller never throttles it. The Fuse Protection card therefore reads `realtimeFuseGuardSupported` from `GET /api/settings`. When it is false, the card shows a "planning-only protection" note (#901) and does not ask for the entity, because the DP's import cap never reads it (#1011). The setup wizard selects a platform and control mode before anything is saved, so it reads `realtimeFuseGuardModes` (platform -> control modes with the guard) from `POST /api/setup/discover` instead. The API applies the same rule through `BatterySystemManager.realtime_fuse_guard_supported_for()`, and checks it again when a platform or control-mode switch starts the guard. All of them derive from the controller's `supports_charge_rate_control`.
 
 #### Evolution Path
 
@@ -718,6 +720,19 @@ integration's services, `battery_control` for number/switch/select/time/button
 entities). It clears with the failure: on the next successful write to that
 target, or a user dismissal (#953).
 
+**Battery not following the schedule**: an accepted write does not mean the
+battery obeys. An inverter whose clock is an hour off runs its time slots an
+hour off, and no integration BESS supports for cloud Growatt exposes that clock
+(#854). So at each quarter boundary `_check_schedule_followed()` compares the
+last applied `PeriodTarget` with the quarter's measured flows, using the rules
+in `schedule_adherence.py`: a planned battery export or grid charge that did not
+happen, or one that happened unplanned. Two such quarters in a row raise a
+dashboard alert that says to check the clock. Quarters that prove nothing are
+skipped (small flows, no energy or room in the battery, discharge inhibit, fuse
+protection holding the charge back, fixed-rate platforms in `LOAD_SUPPORT`, demo
+mode, a failed write). The alert stays until dismissed, because a long slot on a
+wrong clock is still partly on time.
+
 **Severity model**: each component check is governed by two flags —
 `is_required` (is this component critical to the system, used to set the
 dashboard's `has_critical_errors` banner) and `required_methods` (which
@@ -757,6 +772,10 @@ fragility here).
 - Runtime configuration management
 - Validation and error handling
 - Live updates without system restart
+
+### Best Start API (`GET /api/best-start`)
+
+Answers when a load should run (#978). Read-only: it works on a copy of the last optimization's inputs and never touches the schedule or the inverter. See `docs/agents/bess-knowledge.md` → Best start.
 
 ### Inverter Control APIs (`/api/inverter/*`, `/api/growatt/*`)
 

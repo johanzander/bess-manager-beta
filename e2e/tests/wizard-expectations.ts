@@ -26,6 +26,8 @@ export interface WizardExpectation {
   consumptionForecastFound: boolean;
   dischargeInhibitFound: boolean;
   weatherFound: boolean;
+  /** Price forecast sensor the wizard prefills. Optional — absent means none found. */
+  priceForecastEntity?: string;
   /** No current_l1/l2/l3 sensors were discovered (no CT clamps configured) — disables fuse protection regardless of platform capability. Optional, defaults to false. */
   noPhaseSensors?: boolean;
 
@@ -126,6 +128,7 @@ export const EXPECTATIONS: Record<string, WizardExpectation> = {
     consumptionForecastFound: true,
     dischargeInhibitFound: true,
     weatherFound: true,
+    priceForecastEntity: 'sensor.spotforecast_se4_current_price',
   },
   'ci-wizard-nordpool-hacs': {
     growattFound: true,
@@ -152,6 +155,7 @@ export const EXPECTATIONS: Record<string, WizardExpectation> = {
     consumptionForecastFound: false,
     dischargeInhibitFound: false,
     weatherFound: false,
+    noPhaseSensors: true,
   },
   'ci-wizard-both-providers': {
     growattFound: true,
@@ -205,6 +209,7 @@ export const EXPECTATIONS: Record<string, WizardExpectation> = {
     consumptionForecastFound: false,
     dischargeInhibitFound: false,
     weatherFound: false,
+    noPhaseSensors: true,
   },
   'ci-wizard-solis': {
     growattFound: false,
@@ -219,6 +224,7 @@ export const EXPECTATIONS: Record<string, WizardExpectation> = {
     consumptionForecastFound: false,
     dischargeInhibitFound: false,
     weatherFound: false,
+    noPhaseSensors: true,
   },
   'ci-wizard-growatt-vpp': {
     growattFound: false,

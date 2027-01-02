@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { useNavigate, useSearchParams } from 'react-router-dom';
+import { isAxiosError } from 'axios';
 import { Activity, Battery, Download, Home, Settings, Sun, Zap } from 'lucide-react';
 import api from '../lib/api';
 import { downloadDebugBundle } from '../lib/reportProblem';
@@ -39,7 +40,7 @@ const EMPTY_BATTERY: BatteryForm = {
   totalCapacity: 0, minSoc: 0, maxSoc: 100,
   maxChargeDischargePowerKw: 0,
   cycleCostPerKwh: 0,
-  efficiencyCharge: 97, efficiencyDischarge: 97,
+  efficiencyCharge: 0.97, efficiencyDischarge: 0.95,
   temperatureDeratingEnabled: false,
   inverterMaxAcPowerKw: 0, inverterAcPowerMargin: 0.05, inverterRatedPowerKw: 0,
   exportCurtailmentEnabled: false, exportCurtailmentPriceFloor: 0,
@@ -90,6 +91,7 @@ const SettingsPage: React.FC = () => {
   const [batteryForm, setBatteryForm] = useState<BatteryForm>(EMPTY_BATTERY);
   const [homeForm, setHomeForm] = useState<HomeForm>(EMPTY_HOME);
   const [pricingForm, setPricingForm] = useState<PricingForm>(EMPTY_PRICING);
+  const [priceForecastEntity, setPriceForecastEntity] = useState('');
   const [inverterForm, setInverterForm] = useState<InverterForm>(EMPTY_INVERTER);
   const [sensors, setSensors] = useState<PerPlatformSensors>(emptyPerPlatformSensors());
   const [aiForm, setAiForm] = useState<AIAnalystForm>({ apiKey: '', model: 'claude-sonnet-4-6', enabled: true });
@@ -103,6 +105,7 @@ const SettingsPage: React.FC = () => {
   const savedBattery = useRef<string>('');
   const savedHome = useRef<string>('');
   const savedPricing = useRef<string>('');
+  const savedPriceForecastEntity = useRef<string>('');
   const savedInverter = useRef<string>('');
   const savedSensors = useRef<string>('');
   const savedAi = useRef<string>('');
@@ -131,6 +134,7 @@ const SettingsPage: React.FC = () => {
       JSON.stringify(inverterForm) !== savedInverter.current,
     sensors:
       stableStringify(sensors) !== savedSensors.current ||
+      priceForecastEntity !== savedPriceForecastEntity.current ||
       JSON.stringify(inverterForm) !== savedInverter.current,
     system:
       demoEnabled !== savedDemoEnabled ||
@@ -266,6 +270,9 @@ const SettingsPage: React.FC = () => {
       };
       setPricingForm(p);
       savedPricing.current = JSON.stringify(p);
+      const forecastEntity: string = prov_s.priceForecast?.entity ?? '';
+      setPriceForecastEntity(forecastEntity);
+      savedPriceForecastEntity.current = forecastEntity;
 
       const invNew = s.inverter ?? {};
       const uiType = invNew.platform ?? 'growatt_server_min';
@@ -401,6 +408,7 @@ const SettingsPage: React.FC = () => {
         }
         return changed ? next : f;
       });
+      setPriceForecastEntity(current => current || d.priceForecastEntity || '');
       setPowerDownCalendarDisabledBy(d.octopusEntities?.powerDownCalendarDisabledBy);
 
       if (d.detectedPhaseCount) {
@@ -599,7 +607,8 @@ const SettingsPage: React.FC = () => {
       setRealtimeFuseGuardSupported(saved.data?.realtimeFuseGuardSupported);
       setToast({ type: 'success', message: 'Battery settings saved.' });
     } catch (err) {
-      setToast({ type: 'error', message: err instanceof Error ? err.message : 'Save failed.' });
+      const rejection = isAxiosError<{ detail?: string }>(err) ? err.response?.data.detail : undefined;
+      setToast({ type: 'error', message: rejection ?? (err instanceof Error ? err.message : 'Save failed.') });
     } finally {
       setSaving(false);
     }
@@ -628,10 +637,12 @@ const SettingsPage: React.FC = () => {
             powerDownEventsEntity: pricingForm.octopusPowerDownEventsEntity,
           },
           entsoe: { entity: pricingForm.entsoeEntity },
+          priceForecast: { entity: priceForecastEntity },
         },
         ...inverterPatchPayload(),
       });
       savedSensors.current = stableStringify(sensors);
+      savedPriceForecastEntity.current = priceForecastEntity;
       savedPricing.current = JSON.stringify(pricingForm);
       applyResolvedInverterDomain(saved);
       setRealtimeFuseGuardSupported(saved.data?.realtimeFuseGuardSupported);
@@ -827,6 +838,9 @@ const SettingsPage: React.FC = () => {
                   setInverterForm(newForm);
                   // SensorConfigSection handles updating sensors.platform via onChange
                 }}
+                provider={pricingForm.provider}
+                priceForecastEntity={priceForecastEntity}
+                onPriceForecastChange={setPriceForecastEntity}
                 sensorStatus={sensorStatus}
               />
             </div>

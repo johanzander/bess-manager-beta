@@ -16,6 +16,7 @@ from api_dataclasses import (
 from pydantic import ValidationError
 
 import core.bess.settings_store as _sm
+from core.bess.settings import BATTERY_EFFICIENCY_CHARGE, BatterySettings
 from core.bess.settings_store import SettingsStore
 
 # ---------------------------------------------------------------------------
@@ -588,6 +589,45 @@ class TestSchemaMigration:
                 field in battery
             ), f"Expected default for '{field}' to be added by migration"
 
+    def test_battery_efficiency_saved_as_percent_becomes_a_fraction(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """The form asked for "%" but stored the number as typed (#1010)."""
+        store = self._store_with_data(
+            tmp_path,
+            monkeypatch,
+            {"battery": {"efficiency_charge": 97, "efficiency_discharge": 95.5}},
+        )
+        battery = store.get_section("battery")
+
+        assert battery["efficiency_charge"] == pytest.approx(0.97)
+        assert battery["efficiency_discharge"] == pytest.approx(0.955)
+        assert store.replaced_values == []
+        BatterySettings().update(**battery)
+
+    @pytest.mark.parametrize("stored", [1.1, 0, 0.0097, 9.7, 970, None, "97"])
+    def test_unusable_battery_efficiency_is_replaced_and_reported(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, stored: object
+    ) -> None:
+        """BESS must still start on a value the settings model now rejects, and
+        say that it replaced it. 1.1 is two clicks up from 0.97 (#1010)."""
+        store = self._store_with_data(
+            tmp_path,
+            monkeypatch,
+            {"battery": {"efficiency_charge": stored, "efficiency_discharge": 0.9}},
+        )
+        battery = store.get_section("battery")
+
+        assert battery["efficiency_charge"] == BATTERY_EFFICIENCY_CHARGE
+        assert battery["efficiency_discharge"] == 0.9
+        assert len(store.replaced_values) == 1
+        assert "efficiency_charge" in store.replaced_values[0]
+        BatterySettings().update(**battery)
+
+        reloaded = SettingsStore()
+        reloaded.load({})
+        assert reloaded.replaced_values == []
+
     def test_electricity_price_missing_multiplier_fields_get_defaults(
         self, tmp_path, monkeypatch
     ):
@@ -637,6 +677,17 @@ class TestSchemaMigration:
         assert octopus["free_import_price"] == 0.0
         assert octopus["power_up_calendar_entity"] == ""
         assert octopus["import_today_entity"] == "event.import_today"
+
+    def test_price_forecast_is_off_for_configs_written_before_it(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        store = self._store_with_data(
+            tmp_path,
+            monkeypatch,
+            {"energy_provider": {"provider": "nordpool_official"}},
+        )
+        provider = store.get_section("energy_provider")
+        assert provider["price_forecast"] == {"entity": ""}
 
     def test_octopus_configured_free_import_price_preserved(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch

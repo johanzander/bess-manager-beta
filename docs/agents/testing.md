@@ -87,9 +87,6 @@ Tests are split by `pytest.mark.slow`. The slow marker is applied to all
 optimizer/DP tests and all integration tests (auto-marked via
 `core/bess/tests/integration/conftest.py`).
 
-The `run_tests` tool in `issue_fixer.py` calls `pytest --tb=short -q` automatically
-after writing fixes. Fix all failures before finishing.
-
 ## CI Pipeline
 
 CI runs automatically on every PR and push to `main` (`.github/workflows/ci.yml`):
@@ -99,12 +96,14 @@ CI runs automatically on every PR and push to `main` (`.github/workflows/ci.yml`
 | **Fast tests** | `backend/` or `core/` changed | `pytest -m "not slow" -n auto` |
 | **Algorithm tests** | `core/bess/` changed | `pytest -m slow -n auto` |
 | **Frontend checks** | `frontend/` changed | `npm test` + type-check + lint |
-| **E2E tests** | backend/frontend/e2e/docker changed | Playwright: 2 phases (smoke + wizard) against docker-compose mock HA |
-| **Code quality** | Always | Black + Ruff formatting/linting |
+| **E2E tests** | backend/frontend/e2e/docker changed | Playwright smoke tests + Growatt VPP checks against docker-compose mock HA |
+| **E2E wizard (1–4)** | Same as E2E tests | Playwright setup wizard, scenarios split over four parallel jobs |
+| **Code quality** | Always | Black, Ruff, mypy on changed files, guidance line budget, CHANGELOG structure |
 | **Docker build & boot** | `backend/`, `core/`, `frontend/`, or `Dockerfile` changed | Builds production Dockerfile, boots with mock-HA, smoke-tests endpoints |
 
-The E2E job runs Playwright tests covering API contract validation, page-level
-rendering, and the setup wizard flow. It starts in two phases:
+The E2E jobs run Playwright tests covering API contract validation, page-level
+rendering, and the setup wizard flow. Phases 1 and 2 run in `E2E tests`, phase 3
+in the parallel `E2E wizard` jobs:
 1. **Normal day** — tests all pages, API contracts, and navigation
 2. **Growatt VPP** — verifies a fresh-install VPP-mode schedule build completes without error (regression for #399, #469)
 3. **Wizard** — runs the setup wizard against every scenario combination in the table below
@@ -180,7 +179,8 @@ The Docker build & boot job catches a common failure mode: the production
 file is added but not listed, the image builds but crashes at runtime with
 an `ImportError`. This job verifies the app actually starts.
 
-`quality-check.sh` runs fast tests + linting and is used by the issue-fix bot.
+It caches Python dependencies for one ISO week, so unpinned packages can lag a
+release build; the fast tests and the E2E image resolve versions on every run.
 
 ## Docker Compose Environments
 

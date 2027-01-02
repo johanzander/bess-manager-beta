@@ -31,6 +31,9 @@ data.  This schedule is applied to the inverter via Home Assistant.
 latest actual data (replacing predictions with measurements) and may produce
 a different schedule.  Common triggers for schedule changes:
 - Tomorrow's prices become available (typically around 13:00 for Nordpool)
+- With a price forecast sensor configured (#927), tomorrow is already in the
+  horizon before that, on estimated prices (`is_forecast_price` on the period),
+  and the real prices replace them
 - Actual solar or consumption differs from the forecast
 - Battery state differs from what was predicted
 
@@ -868,7 +871,10 @@ doesn't match the schedule:
   `LOAD_SUPPORT`, check for an active discharge-inhibit sensor before
   suspecting the DP or the intent-to-hardware mapping. On Growatt VPP an
   inhibited `SOLAR_STORAGE` period is held with a charge command that follows
-  measured solar minus house load each minute (#868, #991).
+  measured solar minus house load each minute (#868, #991). It is not held on
+  every platform: on SPH cloud, Huawei, Solis and native SolaX self-use keeps
+  serving the load (table in `docs/INVERTER_PLATFORMS.md`, "What the user's
+  controls guarantee").
 - **Force mode** (user override, `core/bess/force_mode.py`): an input to the
   period reconcile (#952 spec §6.7). `_forced_command` reads the mode once per
   reconcile and supplies the forced intent and power to
@@ -1160,6 +1166,24 @@ sum of `consumption_breakdown.planned` over its periods, rendered as a chip
 beside the intent badge. It is display-only — planned load never splits a
 group or changes any control value, so a block inside a longer Load Support
 group tags that group rather than carving it up.
+
+### Best start (issue #978)
+
+`GET /api/best-start` answers "when should this load run?"
+(`core/bess/best_start.py::find_best_start`). For each candidate start it adds
+the load to the consumption forecast, reruns the optimizer's backward pass, and
+compares the optimal plan's cost (net of the energy left at the end) with the
+plan without the load. Lowest added cost wins; the earliest start wins among
+costs equal to two decimals. Every hour is tried, then the quarters around the
+cheapest hour.
+
+It reads the inputs of the last optimization
+(`BatterySystemManager.recent_optimizer_run`, refused when older than 30
+minutes), so it includes declared Planned Consumption Changes -- and a load
+already declared there is counted twice if asked about again. It picks no
+battery action, so it uses a coarser grid than the optimizer (0.1 kWh, 0.5 kW)
+and reuses the no-load values for the periods after the load ends. BESS does
+not remember the answer: the user's automation starts the load and declares it.
 
 
 ### Managed Loads (issue #706)

@@ -183,6 +183,20 @@ The logs show:
 
 **Tip**: Use the **Refresh** button to see the latest log entries. For historical logs, you can use the Home Assistant system log viewer.
 
+### "Battery is not following the schedule"
+
+**Symptoms**: This alert is on the dashboard. A planned export or grid charge did not happen, or one happened unplanned, for two quarters in a row
+**Causes**:
+
+- The inverter's clock is wrong, for example by an hour after a daylight saving change, so its time slots start at the wrong time
+- The inverter is offline
+- Something else controls the inverter, such as another app or a setting changed by hand
+
+**Solutions**:
+
+- Compare the inverter's clock with the real time (for Growatt, in the ShinePhone app) and correct it
+- Dismiss the alert when the cause is fixed. It comes back if the battery still does not follow the schedule
+
 ### "No optimization happening"
 
 **Symptoms**: Battery stays at same level, no strategic intents
@@ -291,6 +305,16 @@ For European users on a day-ahead dynamic tariff that follows the ENTSO-e Transp
 - **How it works**: BESS reads the `prices_today` and `prices_tomorrow` attributes from that single sensor. Each is a list of `{"time", "price"}` entries. Hourly data (PT60M, 24/day) is expanded to the internal 15-minute resolution; native quarterly data (PT15M, 96/day) is used as-is.
 - **Sensor**: The entity ID of the ENTSO-e average-price sensor. Auto-detected by Auto-Configure, or enter it manually.
 - **Prices & VAT**: ENTSO-e prices are wholesale spot prices in EUR/kWh and VAT-**exclusive** by default, so BESS applies the markup/VAT/fees below — just like Nord Pool. ⚠️ If you configured a custom VAT *modifyer* inside the ENTSO-e integration, its prices already include VAT; in that case set the BESS VAT Multiplier to 1.0 to avoid double-counting.
+
+#### Price Forecast (optional)
+
+Day-ahead prices for tomorrow are published around 13:00. Until then BESS can only plan to midnight. With a price forecast sensor it plans through tomorrow all day, and today's figures change less when the real prices arrive.
+
+- **Supported sensors**: [spotforecast.eu](https://github.com/jan-mucha/ha-spotforecast) and [EpexPredictor](https://github.com/b3nn0/EpexPredictor). The setup wizard and Auto-Configure find them and show them under **Price Forecast** on the **Integrations** tab. You can also enter any sensor that lists prices like the Nord Pool HACS sensor does (`raw_today` and `raw_tomorrow`).
+- **Price area**: The sensor must be for your price area. Its currency, VAT and fees don't matter, because BESS works those out by comparing the sensor with today's published prices.
+- **Real prices always win**: The forecast is only used for tomorrow, and only until the real prices arrive. The dashboard says when tomorrow is based on forecast prices.
+- **If something is wrong**: When the sensor doesn't match today's prices, for example because it is set to another price area, BESS ignores it and shows a warning under System Health.
+- **Turn it off**: Clear the sensor under Settings → Integrations → Price Forecast. Not available for Octopus Energy.
 
 #### Price Calculation
 
@@ -435,6 +459,85 @@ Entries can be timestamped for tomorrow; BESS places them on the real horizon, s
 
 **If the declaration is broken, BESS says so rather than ignoring it.** A missing, unavailable or malformed entity is reported as an error on the system health check — declaring an EV session and having it silently dropped would be worse than a clear failure. The one thing BESS corrects rather than rejects: if a subtraction removes more load than your forecast contains, that period is clamped to zero and a warning is raised, because negative consumption isn't physical.
 
+### Best start — asking BESS when to run a load
+
+For a load you can start at any time, such as the car or the dishwasher, BESS can tell you which start adds least to your total cost. It plans the battery around the load at each possible start, so it takes your prices, solar forecast and battery into account. BESS only answers: your automation starts the load.
+
+`GET /api/best-start` takes:
+
+| Parameter | Meaning |
+|---|---|
+| `energyKwh` | Energy the load uses, in kWh. |
+| `durationMinutes` | How long it runs, up to 1440 (24 hours). |
+| `latestEnd` | Optional. When it must be done, as an ISO-8601 time **with a UTC offset**. |
+
+It answers with the cheapest `start` and its `end`, the `addedCost` compared with not running the load, `addedCostIfStartedNow` for comparison, the `currency`, and `pricesKnownUntil`, the end of the prices it used. Starts are on the quarter-hour, and the earliest one wins if several cost the same.
+
+This example asks when a car needing 20 kWh over 4 hours should charge, to be done by 07:00. Create a date-and-time helper called `input_datetime.car_start`, and use the same access token and hostname as for [Force Mode](#force-mode--overriding-the-plan).
+
+```yaml
+rest_command:
+  bess_best_start:
+    url: >-
+      http://<addon-hostname>:8080/api/best-start?energyKwh={{ energy_kwh }}&durationMinutes={{ minutes }}&latestEnd={{ latest_end | urlencode }}
+    headers:
+      authorization: !secret bess_authorization
+    timeout: 60
+
+automation:
+  - alias: "Car: ask BESS when to charge"
+    triggers:
+      - trigger: state
+        entity_id: binary_sensor.car_plugged_in
+        to: "on"
+    actions:
+      - action: rest_command.bess_best_start
+        data:
+          energy_kwh: 20
+          minutes: 240
+          latest_end: >-
+            {{ (today_at('07:00') + timedelta(days=1 if now() > today_at('07:00') else 0)).isoformat() }}
+        response_variable: best
+      - condition: template
+        value_template: "{{ best.status == 200 }}"
+      - action: input_datetime.set_datetime
+        target:
+          entity_id: input_datetime.car_start
+        data:
+          timestamp: "{{ as_timestamp(best.content.start) }}"
+
+  - alias: "Car: start charging"
+    triggers:
+      - trigger: time
+        at: input_datetime.car_start
+    actions:
+      - action: switch.turn_on
+        target:
+          entity_id: switch.car_charger
+```
+
+Then tell BESS the load is coming, so the battery is planned around it from the next 15-minute update. Add this to the `blocks` template of your **Planned Consumption Changes** sensor:
+
+```yaml
+            {% set car_start = state_attr('input_datetime.car_start', 'timestamp') %}
+            {% if car_start %}
+              {% set blocks = blocks + [{
+                'start': (car_start | as_datetime | as_local).isoformat(),
+                'end': ((car_start + 4 * 3600) | as_datetime | as_local).isoformat(),
+                'energy_kwh': 20.0
+              }] %}
+            {% endif %}
+```
+
+Good to know:
+
+- **Ask once per load.** After you have announced a load, BESS counts it as planned. Asking about the same load again would count it twice.
+- **It looks only as far as the prices BESS plans with.** Before tomorrow's prices arrive, the answer covers today only, even if `latestEnd` is later. With a [price forecast](#price-forecast-optional) sensor it covers tomorrow too, based on the forecast, so the best start can change when the real prices arrive. If the load can't finish in time, you get an error (status 400) instead of an answer.
+- **Decide what happens without an answer.** The example leaves the car uncharged if BESS returns an error. Add a fallback, such as starting at a fixed time, for loads that must run.
+- **The answer can take a while** on a small Home Assistant device, which is why the example raises the 10-second default timeout.
+- **It assumes automatic mode.** While Force mode is on, the battery doesn't follow the plan the answer is based on.
+- BESS answers with status 503 if it has no battery plan from the last 30 minutes, for example just after a restart.
+
 ### EV Charging and Discharge Inhibit
 
 BESS does not control EV charging — it is designed to work alongside it. Under normal circumstances there is no conflict: when electricity is cheap, both the car and the battery charge at the same time.
@@ -442,6 +545,8 @@ BESS does not control EV charging — it is designed to work alongside it. Under
 The exception is grid reward programs such as **Tibber grid rewards**. These programs can start EV charging for grid balancing reasons, even when the spot price is not at its lowest. If BESS were to discharge the battery at the same time, that energy would flow toward the car instead of from the grid — you would miss the grid reward income and also lose the battery capacity you would otherwise have had available for the home.
 
 To prevent this, BESS auto-detects any `binary_sensor` whose entity ID ends with `_charging` or `_is_charging` (for example `binary_sensor.zap263668_charging`), or contains `discharge_inhibit`, and treats it as a **discharge inhibit** signal. When the sensor is `on`, battery discharging is paused regardless of what the schedule says.
+
+**Not every inverter can do this.** It works on Growatt MIN/MIC/MOD/MID. In Growatt VPP mode it does not yet cover export periods. On **Growatt SPH through the Growatt cloud, Huawei, Solis and native SolaX** the inverter's own self-use keeps covering the house load, so the battery can still discharge into the car, even though the Inverter page shows "Inhibited". The full list is in [Inverter Platforms](INVERTER_PLATFORMS.md#what-the-users-controls-guarantee).
 
 The discharge inhibit only affects discharging — it does not change the TOU schedule, trigger battery charging, or interfere with the EV charging session in any way.
 
@@ -459,7 +564,7 @@ Set it from the **Force mode** card on the Dashboard, or remotely over the API. 
 | `GRID_CHARGING` (Charging from Grid) | Charges from the grid at **maximum charge power**, or less where fuse protection limits import. |
 | `IDLE` (Standby) | Holds the stored energy. |
 
-Each mode runs the same way your inverter runs that intent when the optimizer plans it. Force mode overrides the plan's economics, not your fuse limit: with **Fuse protection** on, forced grid charging is held under the fuse limit against the expected house load, and so is forced export if you also chose to limit export. Peak-shaving limits and Octopus Power Down sessions do not apply while forced. If the expected load leaves no room under the fuse, BESS does not charge from the grid for that quarter-hour. Growatt SPH, Huawei and Solis charge in time slots and have no partial rate, so once there is any room they charge at full power, and Growatt SPH also exports at full power whatever your export limit: don't rely on force mode to protect the fuse there. Growatt SPH receives the same discharge slot for `LOAD_SUPPORT` and `BATTERY_EXPORT`, so expect the two to behave alike; which of them it does has not been confirmed on hardware. Export and grid charging keep going until the battery reaches its minimum or maximum state of charge, and the discharge inhibit (below) still applies. On inverters that only take charge/discharge time slots (Growatt SPH, Huawei, Solis), `SOLAR_STORAGE` and `IDLE` cannot stop the inverter's own self-use discharge, exactly as when the optimizer plans them. The same goes for `SOLAR_STORAGE` on native SolaX and on Growatt in VPP mode. A mode your inverter cannot run as requested isn't offered: native SolaX has no `LOAD_SUPPORT` or `IDLE`, Huawei has no `BATTERY_EXPORT`, and Solis has no `BATTERY_EXPORT` or `IDLE`.
+Each mode runs the same way your inverter runs that intent when the optimizer plans it. Force mode overrides the plan's economics, not your fuse limit: with **Fuse protection** on, forced grid charging is held under the fuse limit against the expected house load, and so is forced export if you also chose to limit export. Peak-shaving limits and Octopus Power Down sessions do not apply while forced. If the expected load leaves no room under the fuse, BESS does not charge from the grid for that quarter-hour. Growatt SPH, Huawei and Solis charge in time slots and have no partial rate, so once there is any room they charge at full power, and Growatt SPH also exports at full power whatever your export limit: don't rely on force mode to protect the fuse there. Growatt SPH receives the same discharge slot for `LOAD_SUPPORT` and `BATTERY_EXPORT`, so expect the two to behave alike; which of them it does has not been confirmed on hardware. Export and grid charging keep going until the battery reaches its minimum or maximum state of charge, and the discharge inhibit (above) still applies where your inverter supports it. On inverters that only take charge/discharge time slots (Growatt SPH, Huawei, Solis), `SOLAR_STORAGE` and `IDLE` cannot stop the inverter's own self-use discharge, exactly as when the optimizer plans them. The same goes for `SOLAR_STORAGE` on native SolaX and on Growatt in VPP mode. A mode your inverter cannot run as requested isn't offered: native SolaX has no `LOAD_SUPPORT` or `IDLE`, Huawei has no `BATTERY_EXPORT`, and Solis has no `BATTERY_EXPORT` or `IDLE`.
 
 Force mode survives an add-on restart. It is cleared only when you clear it, or if you switch to an inverter platform that can't run it, in which case the dashboard says so.
 
